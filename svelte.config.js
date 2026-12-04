@@ -1,6 +1,6 @@
 import { vitePreprocess } from "@sveltejs/vite-plugin-svelte";
 
-// letto sia da Vite sia da svelte-check
+// read by both Vite and svelte-check
 export default {
   preprocess: vitePreprocess(),
 };

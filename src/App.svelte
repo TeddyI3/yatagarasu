@@ -137,10 +137,10 @@
 <div class="window">
   <div class="sidebar"><Sidebar /></div>
   {#if app.mode === "calendar"}
-    <div class="reader"><CalendarView /></div>
+    <div class="reader mode-view"><CalendarView /></div>
   {:else}
-    <div class="list"><MessageList bind:searchInput /></div>
-    <div class="reader"><Reader /></div>
+    <div class="list mode-view"><MessageList bind:searchInput /></div>
+    <div class="reader mode-view"><Reader /></div>
     {#if app.aiOpen}<AiPanel />{/if}
   {/if}
 </div>

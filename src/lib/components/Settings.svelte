@@ -1,6 +1,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { getVersion } from "@tauri-apps/api/app";
+  import { getMotion, setMotion, type Motion } from "#lib/motion.js";
   import { app } from "#lib/state.svelte.js";
   import { api, errorText, type Account, type AiProvider, type OAuthSettings, type PresetInfo } from "#lib/api.js";
   import { providerRisk, streamAi, type AiStream } from "#lib/ai.js";
@@ -362,6 +363,12 @@
   // ---------- general ----------
   let notifications = $state(app.config?.notifications ?? true);
   let version = $state("");
+  // applied at once, like the other appearance settings of the system
+  let motion = $state<Motion>(getMotion());
+  function chooseMotion(m: Motion) {
+    motion = m;
+    setMotion(m);
+  }
   getVersion().then((v) => (version = v)).catch(() => {});
   let checking = $state(false);
   async function checkNow() {
@@ -535,7 +542,7 @@
 
             {#if account.auth === "password"}
               <label for="f-pass">{t("Password")}</label>
-              <input id="f-pass" class="field" type="password" bind:value={password} placeholder={saved?.hasSecret && saved.auth === "password" ? "•••••••• (invariata)" : ""} />
+              <input id="f-pass" class="field" type="password" bind:value={password} placeholder={saved?.hasSecret && saved.auth === "password" ? `•••••••• (${t("unchanged")})` : ""} />
             {:else if account.oauth}
               <label for="f-oprov">Provider</label>
               <select id="f-oprov" class="field" bind:value={account.oauth.provider}>
@@ -549,7 +556,7 @@
                 class="field mono"
                 bind:value={account.oauth.clientId}
                 spellcheck="false"
-                placeholder={(account.oauth.provider === "google" || account.oauth.provider === "microsoft") && builtin[account.oauth.provider] ? "integrato in Yatagarasu (lascia vuoto)" : ""}
+                placeholder={(account.oauth.provider === "google" || account.oauth.provider === "microsoft") && builtin[account.oauth.provider] ? t("built into Yatagarasu (leave empty)") : ""}
               />
               {#if account.oauth.clientId.trim() || account.oauth.provider === "custom" || !builtin[account.oauth.provider as "google" | "microsoft"]}
               <label for="f-csec">Client secret</label>
@@ -746,6 +753,35 @@
           </span>
         </label>
 
+        <div class="about">
+          <div>
+            <b>{t("Animations")}</b>
+            <small>{t("macOS style: smooth transitions for windows, menus and panels, run by the GPU. Reduced: almost no movement.")}</small>
+          </div>
+          <div class="segmented small motion">
+            <button class:on={motion === "full"} onclick={() => chooseMotion("full")}>{t("macOS style")}</button>
+            <button class:on={motion === "reduced"} onclick={() => chooseMotion("reduced")}>{t("Reduced")}</button>
+          </div>
+        </div>
+
+        <div class="about senders">
+          <div>
+            <b>{t("Remote content")}</b>
+            <small>{t("Images and other remote content load automatically only for these senders. Add one with “Always from this sender” above a message.")}</small>
+            {#if app.remoteSenders.length}
+              <ul class="sender-list">
+                {#each app.remoteSenders as addr (addr)}
+                  <li>
+                    <span>{addr}</span>
+                    <button class="tb-btn" aria-label={t("Remove {0}", addr)} title={t("Remove {0}", addr)} onclick={() => app.setTrustedSender(addr, false)}><Icon name="close" size={12} /></button>
+                  </li>
+                {/each}
+              </ul>
+            {:else}
+              <small class="muted">{t("No sender yet.")}</small>
+            {/if}
+          </div>
+        </div>
         <div class="about">
           <div>
             <b>Yatagarasu {version}</b>
@@ -1378,6 +1414,25 @@
     margin-top: 10px;
     font: 11px/1.45 ui-monospace, monospace;
     white-space: pre;
+  }
+  .sender-list {
+    list-style: none;
+    margin: 6px 0 0;
+    padding: 0;
+    max-height: 140px;
+    overflow-y: auto;
+  }
+  .sender-list li {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    padding: 2px 0;
+  }
+  .about .motion {
+    flex: 0 0 auto;
+    flex-direction: row;
+    gap: 0;
   }
   .about .btn {
     flex-shrink: 0;

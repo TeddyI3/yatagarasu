@@ -165,7 +165,7 @@ fn normalized(mut a: Account) -> Res<Account> {
         a.username = a.email.clone();
     }
     if a.auth == AuthKind::Oauth2 {
-        let o = a.oauth.as_ref().ok_or("configurazione OAuth mancante")?;
+        let o = a.oauth.as_ref().ok_or_else(|| tr!("OAuth configuration missing"))?;
         let mut n = oauth::normalize(o)?;
         if o.client_id.trim().is_empty() {
             // built-in credentials: do not copy them into the account
@@ -319,7 +319,7 @@ async fn delete_account(app: AppHandle, id: String) -> Res<()> {
 #[tauri::command]
 async fn oauth_connect(account: Account) -> Res<()> {
     blocking(move || {
-        let settings = account.oauth.clone().ok_or("configurazione OAuth mancante")?;
+        let settings = account.oauth.clone().ok_or_else(|| tr!("OAuth configuration missing"))?;
         oauth::authorize(&account.id, &settings, account.email.trim(), desktop::open_url)
     })
     .await
@@ -626,7 +626,8 @@ async fn cached_thread(app: AppHandle, account: String, ids: Vec<String>) -> Res
 
 // ---------- AI triage ----------
 
-const TRIAGE_CATEGORIES: [&str; 7] = ["importante", "azione", "personale", "lavoro", "notifica", "newsletter", "promozione"];
+/// Triage categories (`src/lib/triage.ts`). Entries saved before 0.3.1 have Italian ids, mapped by the UI when read.
+const TRIAGE_CATEGORIES: [&str; 7] = ["important", "action", "personal", "work", "notification", "newsletter", "promotion"];
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -639,7 +640,7 @@ struct TriageKey {
 #[tauri::command]
 async fn triage_get(app: AppHandle, keys: Vec<TriageKey>) -> Res<Vec<cache::TriageEntry>> {
     if keys.len() > 5000 {
-        return Err("troppe voci".into());
+        return Err(tr!("Too many entries"));
     }
     let keys: Vec<(String, String)> = keys.into_iter().map(|k| (k.account, k.message_id)).collect();
     blocking(move || Ok(mail_cache(&app).triage(&keys))).await
@@ -648,7 +649,7 @@ async fn triage_get(app: AppHandle, keys: Vec<TriageKey>) -> Res<Vec<cache::Tria
 #[tauri::command]
 async fn triage_put(app: AppHandle, entries: Vec<cache::TriageEntry>) -> Res<()> {
     if entries.len() > 5000 {
-        return Err("troppe voci".into());
+        return Err(tr!("Too many entries"));
     }
     let entries: Vec<cache::TriageEntry> = entries
         .into_iter()
@@ -800,6 +801,17 @@ async fn set_flag(app: AppHandle, account: String, folder: String, uid: u32, fla
     .await
 }
 
+/// "Mark all as read" from the folder menu.
+#[tauri::command]
+async fn mark_folder_read(app: AppHandle, account: String, folder: String) -> Res<()> {
+    blocking(move || {
+        imap(&app).with(&account, |s| mail::mark_all_read(s, &folder))?;
+        mail_cache(&app).mark_all_read(&account, &folder);
+        Ok(())
+    })
+    .await
+}
+
 #[tauri::command]
 async fn move_message(app: AppHandle, account: String, folder: String, uid: u32, target: String) -> Res<()> {
     blocking(move || {
@@ -855,7 +867,7 @@ fn open_link(url: String) -> Res<()> {
 #[tauri::command]
 async fn pick_attachments(app: AppHandle) -> Res<Vec<AttachmentRef>> {
     let app2 = app.clone();
-    let files = tokio::task::spawn_blocking(move || app2.dialog().file().set_title("Allega file").blocking_pick_files())
+    let files = tokio::task::spawn_blocking(move || app2.dialog().file().set_title(i18n::t("Attach files")).blocking_pick_files())
         .await
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
@@ -1105,6 +1117,7 @@ pub fn run() {
             get_message,
             thread_messages,
             set_flag,
+            mark_folder_read,
             move_message,
             delete_message,
             save_attachment,
@@ -1143,7 +1156,7 @@ mod tests {
         assert!(same_endpoint(&a, &Account { imap_host: "IMAP.esempio.it.".into(), ..a.clone() }));
         assert!(!same_endpoint(&a, &Account { imap_host: "evil.test".into(), ..a.clone() }));
         assert!(!same_endpoint(&a, &Account { smtp_port: 25, ..a.clone() }));
-        assert!(!same_endpoint(&a, &Account { username: "altro".into(), ..a.clone() }));
+        assert!(!same_endpoint(&a, &Account { username: "other".into(), ..a.clone() }));
         let o = |t: &str| Some(config::OAuthSettings { token_url: t.into(), client_id: "c".into(), ..Default::default() });
         let g = Account { auth: AuthKind::Oauth2, oauth: o("https://oauth2.googleapis.com/token"), ..a.clone() };
         assert!(!same_endpoint(&g, &Account { oauth: o("https://evil.test/token"), ..g.clone() }));

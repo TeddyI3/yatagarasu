@@ -77,7 +77,8 @@
 
   <div class="scroll">
     {#if m}
-      <article>
+      {#key msgKey(m)}
+      <article class="message-in">
         <div class="head">
           <div class="avatar" style:background={avatarColor(m.from?.address ?? "?")}>
             {initials(displayName(m.from))}
@@ -134,9 +135,10 @@
         {/if}
 
         <div class="body">
-          <MailBody html={m.html} text={m.text} inline={m.inline} source={{ account: m.account, folder: m.folder, uid: m.uid }} />
+          <MailBody html={m.html} text={m.text} inline={m.inline} source={{ account: m.account, folder: m.folder, uid: m.uid }} sender={m.from?.address ?? null} />
         </div>
       </article>
+      {/key}
     {:else if app.loadingMessage}
       <div class="placeholder"><div class="spinner"></div></div>
     {:else}

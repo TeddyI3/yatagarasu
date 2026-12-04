@@ -14,6 +14,7 @@ import {
 } from "./api";
 import { categoryOf, dropLegacyTriage, legacyTriage, triageKeyOf, type Category, type Triage } from "./triage";
 import { locale, t } from "./i18n";
+import { isColor } from "./colors";
 
 export interface PendingLink {
   url: string;
@@ -55,6 +56,27 @@ export const roleTitle: Record<string, string> = {
 };
 
 const PAGE = 60;
+
+/** Folder and account colors saved in localStorage, keeping only valid ones. */
+function loadColors(): Record<string, string> {
+  try {
+    const v = JSON.parse(localStorage.getItem("colors") ?? "{}");
+    if (!v || typeof v !== "object") return {};
+    return Object.fromEntries(Object.entries(v).filter((e): e is [string, string] => isColor(e[1])));
+  } catch {
+    return {};
+  }
+}
+
+/** A list of strings saved in localStorage (empty if missing or invalid). */
+function loadList(key: string): string[] {
+  try {
+    const v = JSON.parse(localStorage.getItem(key) ?? "[]");
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
 const UNIFIED_PAGE = 40;
 
 const byDate = (a: MessageSummary, b: MessageSummary) => (b.date ?? 0) - (a.date ?? 0);
@@ -96,6 +118,10 @@ class AppState {
   aiOpen = $state(false);
   /** mail or calendar (remembered between launches) */
   mode = $state<"mail" | "calendar">(localStorage.getItem("mode") === "calendar" ? "calendar" : "mail");
+  /** colors chosen by the user: key "account" for an account, "account\0path" for a folder */
+  colors = $state<Record<string, string>>(loadColors());
+  /** senders whose remote content (images) loads without asking, lowercase */
+  remoteSenders = $state<string[]>(loadList("remoteSenders"));
   /** visible texts of the links of the open message (href -> labels) */
   linkLabels = $state.raw(new Map<string, string[]>());
   pendingLink = $state<PendingLink | null>(null);
@@ -178,6 +204,44 @@ class AppState {
       return k && this.triage[k]?.cat === this.triageFilter;
     });
   });
+
+  /** Color of a folder (or of its account, if the folder has none). */
+  colorOf(account: string, path?: string): string | null {
+    return (path !== undefined ? this.colors[`${account}\u0000${path}`] : undefined) ?? this.colors[account] ?? null;
+  }
+  setColor(key: string, color: string | null) {
+    const next = { ...this.colors };
+    if (color && isColor(color)) next[key] = color.toLowerCase();
+    else delete next[key];
+    this.colors = next;
+    localStorage.setItem("colors", JSON.stringify(next));
+  }
+
+  /** "Mark all as read" from the folder menu. */
+  async markFolderRead(account: string, path: string) {
+    try {
+      await api.markFolderRead(account, path);
+      const list = this.folders[account];
+      if (list) this.folders[account] = list.map((f) => (f.path === path ? { ...f, unread: 0 } : f));
+      if (this.messages.some((m) => m.account === account && m.folder === path && !m.seen))
+        this.messages = this.messages.map((m) => (m.account === account && m.folder === path && !m.seen ? { ...m, seen: true } : m));
+      const f = this.folderOf(account, path);
+      this.notify(t("All messages in “{0}” marked as read", f?.role ? roleTitle[f.role] : (f?.name ?? path)));
+    } catch (e) {
+      this.notify(errorText(e), "error");
+    }
+  }
+
+  trustsSender(address: string | null | undefined) {
+    return !!address && this.remoteSenders.includes(address.toLowerCase());
+  }
+  /** Remote content of this sender loads automatically from now on (or no longer). */
+  setTrustedSender(address: string, on: boolean) {
+    const a = address.trim().toLowerCase();
+    if (!a) return;
+    this.remoteSenders = on ? [...new Set([...this.remoteSenders, a])].sort() : this.remoteSenders.filter((x) => x !== a);
+    localStorage.setItem("remoteSenders", JSON.stringify(this.remoteSenders));
+  }
 
   setMode(mode: "mail" | "calendar") {
     this.mode = mode;

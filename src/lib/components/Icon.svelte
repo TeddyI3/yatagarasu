@@ -1,5 +1,5 @@
 <script lang="ts" module>
-  // Icone a tratto sottile in stile "symbols", disegnate a mano su griglia 24.
+  // Thin-stroke "symbols"-style icons, drawn by hand on a 24 grid.
   export const paths: Record<string, string> = {
     inbox: "M3 13.5 5.6 5.8A2 2 0 0 1 7.5 4.5h9a2 2 0 0 1 1.9 1.3L21 13.5V18a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18Zm0 0h5l1.5 2.5h5l1.5-2.5h5",
     sent: "M21 3 10.5 13.5M21 3l-6.5 18-4-7.5L3 9.5Z",
@@ -44,6 +44,7 @@
     video: "M3.5 7.5A1.5 1.5 0 0 1 5 6h9a1.5 1.5 0 0 1 1.5 1.5v9A1.5 1.5 0 0 1 14 18H5a1.5 1.5 0 0 1-1.5-1.5Zm12 3.5 5-3v8l-5-3",
     link: "M10 14a4 4 0 0 0 5.7 0l3.1-3.1a4 4 0 0 0-5.7-5.7L11.6 6.7M14 10a4 4 0 0 0-5.7 0l-3.1 3.1a4 4 0 0 0 5.7 5.7l1.5-1.5",
     people: "M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Zm-6 9a6 6 0 0 1 12 0m1-16a3.5 3.5 0 0 1 0 7m2.5 2.5A6 6 0 0 1 21 20",
+    palette: "M12 3.5a8.5 8.5 0 0 0 0 17c1.1 0 1.8-.8 1.8-1.7 0-.5-.2-.9-.5-1.2-.3-.3-.5-.7-.5-1.2 0-.9.8-1.7 1.7-1.7h2a4 4 0 0 0 4-4c0-4-3.8-7.2-8.5-7.2ZM7.5 12.5v.1M9.5 8v.1M14.5 8v.1M17 11.5v.1",
   };
 </script>
 

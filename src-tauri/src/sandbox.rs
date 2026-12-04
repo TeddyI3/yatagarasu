@@ -365,7 +365,7 @@ mod tests {
         let out = wrap(bw, &p, &["-c".into(), script], w.path(), "/usr/bin:/bin", false).output().await.unwrap();
         let s = String::from_utf8_lossy(&out.stdout);
         let lines: Vec<&str> = s.lines().collect();
-        assert_eq!(lines[0].trim(), "0", "home visibile: {s}");
+        assert_eq!(lines[0].trim(), "0", "home visible: {s}");
         assert!(!s.contains("RUN") && !s.contains("ENV") && !s.contains("DBUS"), "{s}");
         assert_eq!(lines.last().unwrap().trim(), w.path().to_string_lossy());
         assert!(w.path().join("out.txt").exists());

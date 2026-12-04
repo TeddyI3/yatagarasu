@@ -303,6 +303,8 @@ export const api = {
   folderUnread: (account: string, path: string) => invoke<number>("folder_unread", { account, path }),
   threadMessages: (account: string, folder: string, uid: number, ids: string[]) =>
     invoke<MessageSummary[]>("thread_messages", { account, folder, uid, ids }),
+  /** marks every message of the folder as read */
+  markFolderRead: (account: string, folder: string) => invoke<void>("mark_folder_read", { account, folder }),
   setFlag: (account: string, folder: string, uid: number, flag: "seen" | "flagged" | "answered", on: boolean) =>
     invoke<void>("set_flag", { account, folder, uid, flag, on }),
   moveMessage: (account: string, folder: string, uid: number, target: string) =>

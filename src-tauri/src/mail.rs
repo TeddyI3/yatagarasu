@@ -369,13 +369,13 @@ fn starttls_handshake(stream: TcpStream) -> Result<TcpStream, String> {
     let mut line = String::new();
     reader.read_line(&mut line).map_err(err)?;
     if !line.starts_with("* OK") && !line.starts_with("* PREAUTH") {
-        return Err(format!("saluto IMAP inatteso: {}", line.trim()));
+        return Err(tr!("Unexpected IMAP greeting: {0}", line.trim()));
     }
     (&stream).write_all(b"y0 STARTTLS\r\n").map_err(err)?;
     loop {
         line.clear();
         if reader.read_line(&mut line).map_err(err)? == 0 {
-            return Err("connessione chiusa durante STARTTLS".into());
+            return Err(tr!("Connection closed during STARTTLS"));
         }
         if let Some(rest) = line.strip_prefix("y0 ") {
             if rest.to_ascii_uppercase().starts_with("OK") {
@@ -1216,7 +1216,7 @@ pub fn save_attachment(raw: &[u8], index: u32) -> Result<std::path::PathBuf, Str
     let part = msg.attachments().nth(index as usize).ok_or_else(|| tr!("Attachment not found"))?;
     let name = safe_filename(part.attachment_name().unwrap_or(i18n::t("attachment")));
     let home = std::path::PathBuf::from(std::env::var_os("HOME").ok_or_else(|| tr!("HOME is not set"))?);
-    let dir = [home.join("Downloads"), home.join("Scaricati")]
+    let dir = [home.join("Downloads"), home.join("Scaricati")] // "Scaricati": Downloads on Italian systems
         .into_iter()
         .find(|d| d.is_dir())
         .unwrap_or(home);
@@ -1262,12 +1262,22 @@ pub fn set_flag(s: &mut Imap, folder: &str, uid: u32, flag: &str, on: bool) -> R
         "seen" => "\\Seen",
         "flagged" => "\\Flagged",
         "answered" => "\\Answered",
-        _ => return Err("flag sconosciuto".into()),
+        _ => return Err(tr!("Unknown flag")),
     };
     s.select_rw(folder)?;
     let op = if on { "+" } else { "-" };
     s.uid_store(uid.to_string(), format!("{op}FLAGS.SILENT ({flag})"))
         .map_err(err)?;
+    Ok(())
+}
+
+/// Marks every message of the folder as read with a single STORE.
+pub fn mark_all_read(s: &mut Imap, folder: &str) -> Result<(), String> {
+    imap_safe(folder)?;
+    if s.select(folder)?.exists == 0 {
+        return Ok(());
+    }
+    s.store("1:*", "+FLAGS.SILENT (\\Seen)").map_err(err)?;
     Ok(())
 }
 
@@ -1277,7 +1287,7 @@ pub fn move_message(s: &mut Imap, folder: &str, uid: u32, target: &str) -> Resul
     if s.uid_mv(uid.to_string(), target).is_ok() {
         return Ok(());
     }
-    s.uid_copy(uid.to_string(), quote(target)).map_err(err)?; // target validato sopra
+    s.uid_copy(uid.to_string(), quote(target)).map_err(err)?; // target validated above
     s.uid_store(uid.to_string(), "+FLAGS.SILENT (\\Deleted)").map_err(err)?;
     s.uid_expunge(uid.to_string())
         .or_else(|_| s.expunge())
@@ -1449,7 +1459,7 @@ mod tests {
 
     #[test]
     fn filenames_are_neutralized() {
-        assert_eq!(safe_filename("fattura\u{202E}fdp.exe"), "fatturafdp.exe");
+        assert_eq!(safe_filename("invoice\u{202E}fdp.exe"), "invoicefdp.exe");
         assert_eq!(safe_filename("../../.bashrc"), "_.._.bashrc");
         assert_eq!(safe_filename(".."), "attachment");
         assert_eq!(safe_filename("ok\u{7}\u{1b}[31mred.txt"), "ok[31mred.txt");

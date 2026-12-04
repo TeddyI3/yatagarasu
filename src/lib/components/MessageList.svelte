@@ -283,7 +283,7 @@
               {#if tag}
                 <span class="tag" style:--c={categories[tag.cat].color} title={tag.why}>{categories[tag.cat].label}</span>
               {/if}
-              {#if multi}<span class="acct">{accountLabels.get(m.account) ?? ""}</span>{/if}
+              {#if multi}<span class="acct" style:color={app.colorOf(m.account)}>{accountLabels.get(m.account) ?? ""}</span>{/if}
             </span>
           {/if}
         </span>

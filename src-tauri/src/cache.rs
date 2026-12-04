@@ -581,6 +581,12 @@ impl Cache {
         self.recount();
     }
 
+    /// Every cached message of the folder becomes read, and its unread count zero.
+    pub fn mark_all_read(&self, account: &str, path: &str) {
+        self.with(|c| c.execute("UPDATE summary SET seen = 1 WHERE account = ?1 AND path = ?2 AND seen = 0", params![account, path]));
+        self.set_folder_unread(account, path, 0);
+    }
+
     pub fn set_flag(&self, account: &str, path: &str, uid: u32, flag: &str, on: bool) {
         let col = match flag {
             "seen" => "seen",
@@ -841,7 +847,7 @@ mod tests {
             folder: "INBOX".into(),
             uid,
             message_id: Some(format!("m{uid}@x")),
-            subject: format!("oggetto {uid}"),
+            subject: format!("subject {uid}"),
             from: None,
             to: vec![],
             date: Some(date),
@@ -962,10 +968,10 @@ mod tests {
         synced(&c, "a", "INBOX", 1, 1);
         c.put_summaries("a", "INBOX", &[msg(1, 1)]);
         c.put_body("a", "INBOX", 1, b"x");
-        c.put_triage(&[TriageEntry { account: "a".into(), message_id: "m1@x".into(), cat: "lavoro".into(), why: String::new() }]);
+        c.put_triage(&[TriageEntry { account: "a".into(), message_id: "m1@x".into(), cat: "work".into(), why: String::new() }]);
         c.purge_account("a");
         assert!(c.triage(&[("a".into(), "m1@x".into())]).is_empty());
-        assert!(c.search("a", "INBOX", "oggetto", 10).is_empty());
+        assert!(c.search("a", "INBOX", "subject", 10).is_empty());
         assert!(c.folders("a").is_none());
         assert!(c.page("a", "INBOX", 0, 10).is_none());
         assert_eq!(c.body_bytes.load(Ordering::Relaxed), 0);
@@ -986,7 +992,7 @@ mod tests {
         assert_eq!(c.sync_mailbox("a", "INBOX", 5).top, 2);
         c.remove("a", "INBOX", 7);
         assert_eq!(c.sync_mailbox("a", "INBOX", 5).top, 2);
-        // UIDVALIDITY diversa: stato azzerato
+        // different UIDVALIDITY: state reset
         assert_eq!(c.sync_mailbox("a", "INBOX", 6), MailboxState::default());
     }
 
@@ -1034,7 +1040,7 @@ mod tests {
         let t: Vec<(String, u32)> = c.thread("a", &["<m1@x>".into()]).into_iter().map(|m| (m.folder, m.uid)).collect();
         assert_eq!(t.len(), 3, "{t:?}");
         assert!(t.contains(&("Sent".into(), 7)) && t.contains(&("INBOX".into(), 3)));
-        assert!(c.thread("a", &["altro@x".into()]).is_empty());
+        assert!(c.thread("a", &["other@x".into()]).is_empty());
         c.remove("a", "Sent", 7);
         assert_eq!(c.thread("a", &["m7@x".into()]).len(), 1, "only who quotes it");
     }
@@ -1043,11 +1049,11 @@ mod tests {
     fn triage_is_stored() {
         let c = Cache::memory();
         let e = |id: &str, cat: &str| TriageEntry { account: "a".into(), message_id: id.into(), cat: cat.into(), why: "x".into() };
-        c.put_triage(&[e("1@x", "lavoro"), e("2@x", "newsletter")]);
-        c.put_triage(&[e("1@x", "importante")]);
+        c.put_triage(&[e("1@x", "work"), e("2@x", "newsletter")]);
+        c.put_triage(&[e("1@x", "important")]);
         let mut got = c.triage(&[("a".into(), "1@x".into()), ("a".into(), "2@x".into()), ("a".into(), "3@x".into())]);
         got.sort_by(|a, b| a.message_id.cmp(&b.message_id));
-        assert_eq!(got, vec![e("1@x", "importante"), e("2@x", "newsletter")]);
+        assert_eq!(got, vec![e("1@x", "important"), e("2@x", "newsletter")]);
     }
 
     #[cfg(unix)]
@@ -1068,9 +1074,9 @@ mod tests {
         assert_eq!(c.body("a", "INBOX", 1).unwrap(), b"ok");
         assert!(c.reader.lock().unwrap().is_some());
         let mode: i64 = c.with(|db| db.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))).unwrap();
-        assert_eq!(mode, 2, "auto_vacuum incrementale");
+        assert_eq!(mode, 2, "incremental auto_vacuum");
         // future schema change: the cache is rebuilt, the triage stays
-        c.put_triage(&[TriageEntry { account: "a".into(), message_id: "1@x".into(), cat: "lavoro".into(), why: String::new() }]);
+        c.put_triage(&[TriageEntry { account: "a".into(), message_id: "1@x".into(), cat: "work".into(), why: String::new() }]);
         c.with(|db| db.execute_batch("PRAGMA user_version = 99;"));
         drop(c);
         let c = Cache::open(&path).unwrap();

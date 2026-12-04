@@ -4,6 +4,8 @@
   import { folderTree } from "#lib/folders.js";
   import { cal } from "#lib/calendar.svelte.js";
   import { t } from "#lib/i18n/index.js";
+  import { PALETTE } from "#lib/colors.js";
+  import ContextMenu, { type MenuItem } from "./ContextMenu.svelte";
 
   /** icon per role (where the role name is not already an icon) */
   const roleIcon: Record<string, string> = { flagged: "flag" };
@@ -13,6 +15,50 @@
 
   function active(account: string, path: string) {
     return app.view.kind === "folder" && app.view.account === account && app.view.path === path;
+  }
+
+  // ---------- right-click menu: mark as read, colors ----------
+  let menu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null);
+  let colorInput = $state<HTMLInputElement>();
+  let colorKey = "";
+
+  function colorItems(key: string): MenuItem[] {
+    const current = app.colors[key] ?? null;
+    return [
+      ...PALETTE.map((c): MenuItem => ({ label: c.label, color: c.value, checked: current === c.value, action: () => app.setColor(key, c.value) })),
+      "sep",
+      {
+        label: t("Custom…"),
+        color: current && !PALETTE.some((c) => c.value === current) ? current : undefined,
+        action: () => {
+          colorKey = key;
+          if (colorInput) {
+            colorInput.value = current ?? "#007aff";
+            colorInput.click();
+          }
+        },
+      },
+      { label: t("No color"), disabled: !current, action: () => app.setColor(key, null) },
+    ];
+  }
+
+  function folderMenu(e: MouseEvent, account: string, path: string) {
+    e.preventDefault();
+    menu = {
+      x: e.clientX,
+      y: e.clientY,
+      items: [
+        { label: t("Open"), icon: "folder", action: () => app.openView({ kind: "folder", account, path }) },
+        { label: t("Mark all as read"), icon: "envelopeOpen", action: () => app.markFolderRead(account, path) },
+        "sep",
+        { label: t("Folder color"), icon: "palette", items: colorItems(`${account}\u0000${path}`) },
+      ],
+    };
+  }
+
+  function accountMenu(e: MouseEvent, account: string) {
+    e.preventDefault();
+    menu = { x: e.clientX, y: e.clientY, items: [{ label: t("Account color"), icon: "palette", items: colorItems(account) }] };
   }
 </script>
 
@@ -80,8 +126,9 @@
       {@const favorites = tree.favorites}
       {@const others = tree.others}
       {#if multi}
-        <button class="section toggle" title={acc.email} onclick={() => (collapsed[acc.id] = !collapsed[acc.id])}>
+        <button class="section toggle" title={acc.email} onclick={() => (collapsed[acc.id] = !collapsed[acc.id])} oncontextmenu={(e) => accountMenu(e, acc.id)}>
           <span class="chev" class:closed={collapsed[acc.id]}><Icon name="chevronDown" size={11} /></span>
+          {#if app.colors[acc.id]}<span class="acc-dot" style:background={app.colors[acc.id]}></span>{/if}
           {acc.name || acc.email}
         </button>
       {:else if favorites.length}
@@ -120,14 +167,28 @@
   </div>
 </aside>
 
+{#if menu}
+  <ContextMenu x={menu.x} y={menu.y} items={menu.items} onclose={() => (menu = null)} />
+{/if}
+<!-- native color picker for "Custom…" (opened from the menu) -->
+<input
+  class="color-input"
+  type="color"
+  tabindex="-1"
+  aria-hidden="true"
+  bind:this={colorInput}
+  oninput={(e) => app.setColor(colorKey, e.currentTarget.value)}
+/>
+
 {#snippet row(account: string, path: string, label: string, icon: string, unread: number, depth: number)}
   <button
     class="row"
     class:active={active(account, path)}
     style:padding-left="{10 + depth * 14}px"
     onclick={() => app.openView({ kind: "folder", account, path })}
+    oncontextmenu={(e) => folderMenu(e, account, path)}
   >
-    <span class="ico"><Icon name={icon} size={17} /></span>
+    <span class="ico" style:color={app.colorOf(account, path)}><Icon name={icon} size={17} /></span>
     <span class="label">{label}</span>
     {#if unread > 0}<span class="badge">{unread}</span>{/if}
   </button>
@@ -266,12 +327,27 @@
     border-radius: 6px;
     text-align: left;
     color: var(--text);
+    transition: background-color 0.12s;
   }
   .row:hover {
     background: var(--bg-hover);
   }
   .row.active {
     background: var(--bg-selected-muted);
+  }
+  .acc-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .color-input {
+    position: fixed;
+    left: -100px;
+    top: 0;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
   }
   .ico {
     color: var(--accent);

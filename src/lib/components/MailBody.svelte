@@ -9,22 +9,25 @@
     text,
     inline = [],
     source = null,
+    sender = null,
   }: {
     html: string | null;
     text: string;
     inline?: InlinePart[];
     /** message to ask the inline image bytes from */
     source?: { account: string; folder: string; uid: number } | null;
+    /** sender's address: remote content loads by itself if the user trusts it */
+    sender?: string | null;
   } = $props();
 
   let allowRemote = $state(false);
   let frame = $state<HTMLIFrameElement>();
   let height = $state(200);
 
-  // every new message starts again with remote content blocked
+  // every new message starts again with remote content blocked, unless the sender is trusted
   $effect(() => {
     html;
-    allowRemote = false;
+    allowRemote = app.trustsSender(sender);
   });
 
   // Inline images: raw bytes from the backend (ArrayBuffer, no Base64 or
@@ -174,6 +177,16 @@
       <Icon name="photo" size={15} />
       <span>{t("Remote content blocked to protect your privacy.")}</span>
       <button class="btn" onclick={() => (allowRemote = true)}>{t("Load")}</button>
+      {#if sender}
+        <button
+          class="btn"
+          title={t("Remote content from {0} will load automatically. You can change this in Settings → General.", sender)}
+          onclick={() => {
+            app.setTrustedSender(sender, true);
+            allowRemote = true;
+          }}>{t("Always from this sender")}</button
+        >
+      {/if}
     </div>
   {/if}
   <div class="paper">

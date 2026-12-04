@@ -4,6 +4,10 @@
     | {
         label: string;
         icon?: string;
+        /** color swatch shown in place of the icon */
+        color?: string;
+        /** check mark next to the label */
+        checked?: boolean;
         hint?: string;
         danger?: boolean;
         disabled?: boolean;
@@ -146,8 +150,9 @@
         onmouseenter={(e) => hover(i, e)}
         onclick={() => run(i)}
       >
-        <span class="ic">{#if it.icon}<Icon name={it.icon} size={15} />{/if}</span>
+        <span class="ic">{#if it.color}<span class="swatch" style:background={it.color}></span>{:else if it.icon}<Icon name={it.icon} size={15} />{/if}</span>
         <span class="lb">{it.label}</span>
+        {#if it.checked}<span class="hint"><Icon name="check" size={12} stroke={2.4} /></span>{/if}
         {#if it.items}
           <span class="chev"><Icon name="chevronDown" size={11} /></span>
         {:else if it.hint}
@@ -207,6 +212,12 @@
     display: flex;
     justify-content: center;
     flex-shrink: 0;
+  }
+  .swatch {
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.25);
   }
   .lb {
     flex: 1;

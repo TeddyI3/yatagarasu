@@ -166,14 +166,26 @@ pub fn provider_from(p: &Preset) -> AiProvider {
 
 /// Provider of the first setup: Claude (without tools) if present, otherwise
 /// the first installed CLI. Agentic CLIs only if they can run isolated
-/// (AUD-003).
-pub fn default_provider() -> AiProvider {
+/// (AUD-003). None if no known CLI is installed.
+pub fn default_provider() -> Option<AiProvider> {
     let isolated = crate::sandbox::available();
-    PRESETS
-        .iter()
-        .find(|p| (p.text_only || isolated) && installed(p.program))
-        .map(provider_from)
-        .unwrap_or_else(|| provider_from(&PRESETS[0]))
+    PRESETS.iter().find(|p| (p.text_only || isolated) && installed(p.program)).map(provider_from)
+}
+
+/// Earlier versions put Claude Code in the configuration at first launch even
+/// when it was not installed. A provider still exactly as it was added
+/// automatically, whose program is missing, is removed.
+pub fn drop_unused_default(providers: &mut Vec<AiProvider>, default: &mut Option<String>) -> bool {
+    let [p] = providers.as_slice() else { return false };
+    let Some(preset) = PRESETS.iter().find(|pr| pr.id == p.id) else { return false };
+    let auto = provider_from(preset);
+    let untouched = p.name == auto.name && p.command == auto.command && p.sandbox && p.allow.is_empty();
+    if !untouched || installed(preset.program) {
+        return false;
+    }
+    providers.clear();
+    *default = None;
+    true
 }
 
 /// Graphical apps often start with a reduced PATH: we add the folders where
@@ -725,6 +737,22 @@ mod tests {
         assert!(state.input("n", "x").await.is_err());
         execute(emit, &provider, "ping", rx, None).await.unwrap();
         assert!(quiet.lock().unwrap().iter().all(|(_, e)| !e));
+    }
+
+    #[test]
+    fn only_untouched_missing_defaults_are_dropped() {
+        // edited by the user: kept even if the program is missing
+        let mut edited = provider_from(&PRESETS[0]);
+        edited.command.push_str(" --model x");
+        let mut v = vec![edited];
+        let mut d = Some(v[0].id.clone());
+        assert!(!drop_unused_default(&mut v, &mut d));
+        assert_eq!(v.len(), 1);
+        // a preset whose program is certainly missing, untouched: dropped
+        let mut gone = provider_from(&PRESETS[0]);
+        gone.id = "no-such".into();
+        let mut v = vec![gone];
+        assert!(!drop_unused_default(&mut v, &mut d), "unknown ids are never touched");
     }
 
     #[test]

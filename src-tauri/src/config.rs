@@ -160,7 +160,7 @@ fn load_from_disk() -> AppConfig {
         // first run: suggest the AI CLI that is on the computer
         None => {
             let p = crate::ai::default_provider();
-            AppConfig { default_provider: Some(p.id.clone()), providers: vec![p], ..Default::default() }
+            AppConfig { default_provider: p.as_ref().map(|p| p.id.clone()), providers: p.into_iter().collect(), ..Default::default() }
         }
     };
     if let Some(mut legacy) = cfg.account.take()
@@ -176,7 +176,8 @@ fn load_from_disk() -> AppConfig {
             seen.insert(id);
         }
     }
-    if crate::ai::upgrade_legacy(&mut cfg.providers) {
+    let dropped = crate::ai::drop_unused_default(&mut cfg.providers, &mut cfg.default_provider);
+    if crate::ai::upgrade_legacy(&mut cfg.providers) || dropped {
         let _ = save(&cfg);
     }
     cfg

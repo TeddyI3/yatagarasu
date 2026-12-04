@@ -186,7 +186,7 @@ fn e2e() {
     // XOAUTH2: valid token accepted (Dovecot checks it with introspection), fake token rejected
     if std::env::var("YATA_E2E_OAUTH").is_ok() {
         mail::connect(&acc, &Creds::Bearer("tok-mario".into())).expect("xoauth2").logout().ok();
-        assert!(mail::connect(&acc, &Creds::Bearer("tok-falso".into())).is_err());
+        assert!(mail::connect(&acc, &Creds::Bearer("tok-fake".into())).is_err());
     }
 
     // real-time mail

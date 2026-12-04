@@ -196,7 +196,7 @@
       cancelAnimationFrame(frame);
       frame = 0;
       if (backup !== null) d.body = backup;
-      if (e !== "annullato") app.notify(errorText(e), "error");
+      if (e !== t("Cancelled")) app.notify(errorText(e), "error");
     } finally {
       aiMode = "idle";
       current = null;
