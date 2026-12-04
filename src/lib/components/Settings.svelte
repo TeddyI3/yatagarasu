@@ -1,0 +1,1398 @@
+<script lang="ts">
+  import { untrack } from "svelte";
+  import { getVersion } from "@tauri-apps/api/app";
+  import { app } from "#lib/state.svelte.js";
+  import { api, errorText, type Account, type AiProvider, type OAuthSettings, type PresetInfo } from "#lib/api.js";
+  import { providerRisk, streamAi, type AiStream } from "#lib/ai.js";
+  import { avatarColor, initials } from "#lib/format.js";
+  import Icon from "./Icon.svelte";
+  import { t } from "#lib/i18n/index.js";
+
+  const firstRun = !app.accounts.some((a) => a.hasSecret);
+  let tab = $state<"account" | "ai" | "general">("account");
+
+  // ---------- account ----------
+  const blank = (): Account => ({
+    id: `new-${crypto.randomUUID()}`,
+    name: "",
+    email: "",
+    username: "",
+    imapHost: "",
+    imapPort: 993,
+    imapSecurity: "tls",
+    smtpHost: "",
+    smtpPort: 465,
+    smtpSecurity: "tls",
+    auth: "password",
+    oauth: null,
+    signature: "",
+  });
+  const blankOAuth = (provider = "google"): OAuthSettings => ({
+    provider,
+    clientId: "",
+    clientSecret: null,
+    authUrl: "",
+    tokenUrl: "",
+    scope: "",
+  });
+
+  function strip(a: (typeof app.accounts)[number]): Account {
+    const { hasSecret: _h, secretFallback: _s, ...rest } = $state.snapshot(a);
+    return { ...blank(), ...rest };
+  }
+
+  let editingId = $state<string | null>(app.accounts[0]?.id ?? null);
+  let account = $state<Account>(app.accounts[0] ? strip(app.accounts[0]) : blank());
+  let saved = $derived(app.account(account.id));
+  let password = $state("");
+  /** App passwords (Google, Apple, Yahoo) are shown in groups of 4 with spaces. */
+  const cleanPassword = () => {
+    const p = password.trim();
+    return /^[a-z]{4}( [a-z]{4}){3}$/i.test(p) ? p.replace(/ /g, "") : p;
+  };
+  let accountStatus = $state<{ ok: boolean; text: string } | null>(null);
+  let busy = $state(false);
+  let oauthState = $state<"idle" | "waiting" | "done">("idle");
+  let hint = $state("");
+
+  function edit(id: string | null) {
+    if (oauthState === "waiting") api.oauthCancel();
+    editingId = id;
+    const a = id ? app.account(id) : null;
+    account = a ? strip(a) : blank();
+    password = "";
+    prevEmail = account.email;
+    accountStatus = null;
+    oauthState = "idle";
+    hint = "";
+    manual = false;
+  }
+
+  const mailPresets: Record<string, Partial<Account> & { hint?: string }> = {
+    Gmail: {
+      imapHost: "imap.gmail.com", imapPort: 993, imapSecurity: "tls", smtpHost: "smtp.gmail.com", smtpPort: 465, smtpSecurity: "tls",
+      get hint() { return t("Use an “app password” or OAuth2 with a Google Cloud Client ID (“Desktop app” type)."); },
+    },
+    Outlook: {
+      imapHost: "outlook.office365.com", imapPort: 993, imapSecurity: "tls", smtpHost: "smtp.office365.com", smtpPort: 587, smtpSecurity: "starttls",
+      auth: "oauth2",
+      get hint() { return t("Microsoft requires OAuth2: register an app in Entra ID (public client, redirect http://localhost) and paste the Client ID."); },
+    },
+    iCloud: {
+      imapHost: "imap.mail.me.com", imapPort: 993, imapSecurity: "tls", smtpHost: "smtp.mail.me.com", smtpPort: 587, smtpSecurity: "starttls",
+      get hint() { return t("An app-specific password is needed: account.apple.com → Sign-In and Security → App-Specific Passwords."); },
+    },
+    Fastmail: {
+      imapHost: "imap.fastmail.com", imapPort: 993, imapSecurity: "tls", smtpHost: "smtp.fastmail.com", smtpPort: 465, smtpSecurity: "tls",
+      get hint() { return t("Use a Fastmail app password."); },
+    },
+  };
+
+  function applyPreset(name: string) {
+    const { hint: h, ...p } = mailPresets[name];
+    Object.assign(account, p);
+    if (account.auth === "oauth2" && !account.oauth) account.oauth = blankOAuth(name === "Outlook" ? "microsoft" : "google");
+    if (account.oauth) account.oauth.provider = name === "Outlook" ? "microsoft" : name === "Gmail" ? "google" : account.oauth.provider;
+    hint = h ?? "";
+  }
+
+  let prevEmail = untrack(() => account.email);
+  function onEmail() {
+    if (!account.username || account.username === prevEmail) account.username = account.email;
+    prevEmail = account.email;
+    const domain = account.email.split("@")[1]?.toLowerCase() ?? "";
+    if (!account.imapHost) {
+      if (/gmail|googlemail/.test(domain)) applyPreset("Gmail");
+      else if (/icloud|me\.com|mac\.com/.test(domain)) applyPreset("iCloud");
+      else if (/outlook|hotmail|live\./.test(domain)) applyPreset("Outlook");
+      else if (/fastmail/.test(domain)) applyPreset("Fastmail");
+    }
+  }
+
+  // ---------- one-click sign-in (Google, Microsoft) ----------
+  type Cloud = "google" | "microsoft";
+  const builtin = $derived(app.config?.oauthClients ?? { google: false, microsoft: false });
+  const cloudName = (p: Cloud) => (p === "google" ? "Google" : "Microsoft");
+  function detectCloud(email: string, imapHost: string): Cloud | null {
+    const d = email.split("@")[1]?.toLowerCase() ?? "";
+    if (/^(gmail|googlemail)\.com$/.test(d) || imapHost === "imap.gmail.com") return "google";
+    if (/^(outlook|hotmail|live|msn)\.[a-z.]+$/.test(d) || /office365\.com$/.test(imapHost)) return "microsoft";
+    return null;
+  }
+  const cloud = $derived(detectCloud(account.email, account.imapHost));
+  /** full form instead of the simple flow */
+  let manual = $state(false);
+  const quick = $derived(!saved && cloud !== null && !manual);
+  let msClientId = $state("");
+  /** Gmail without built-in credentials: the app password is suggested, the Google Cloud registration on request */
+  let googleSetup = $state(false);
+  let setupBusy = $state(false);
+
+  async function quickSignIn() {
+    if (!cloud) return;
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(account.email.trim())) {
+      accountStatus = { ok: false, text: t("Enter your email address.") };
+      return;
+    }
+    const p = cloud;
+    applyPreset(p === "google" ? "Gmail" : "Outlook");
+    hint = "";
+    account.email = account.email.trim();
+    account.username = account.email;
+    account.auth = "oauth2";
+    account.oauth = blankOAuth(p);
+    await oauthLogin();
+    if (oauthState === "done") await saveAccount();
+  }
+
+  async function importGoogle() {
+    setupBusy = true;
+    try {
+      if (await api.oauthImportGoogle()) {
+        await app.reloadConfig();
+        app.notify(t("Google credentials imported: signing in is now one click"));
+      }
+    } catch (e) {
+      app.notify(errorText(e), "error");
+    } finally {
+      setupBusy = false;
+    }
+  }
+
+  async function saveMicrosoft() {
+    setupBusy = true;
+    try {
+      await api.oauthSetMicrosoft(msClientId);
+      await app.reloadConfig();
+      app.notify(t("Microsoft application ID saved: signing in is now one click"));
+    } catch (e) {
+      app.notify(errorText(e), "error");
+    } finally {
+      setupBusy = false;
+    }
+  }
+
+  function usePassword() {
+    manual = true;
+    applyPreset(cloud === "google" ? "Gmail" : "Outlook");
+    setAuth("password");
+    if (cloud === "google") hint = t("Paste the 16-letter app password in the Password field, then press “Add”.");
+  }
+
+  const open = (url: string) => api.openLink(url).catch((e) => app.notify(errorText(e), "error"));
+
+  function setAuth(kind: "password" | "oauth2") {
+    account.auth = kind;
+    if (kind === "oauth2" && !account.oauth) account.oauth = blankOAuth(/outlook|office365/.test(account.imapHost) ? "microsoft" : "google");
+    accountStatus = null;
+  }
+
+  async function oauthLogin() {
+    const p = account.oauth?.provider;
+    if (!account.oauth?.clientId.trim() && !((p === "google" || p === "microsoft") && builtin[p])) {
+      accountStatus = { ok: false, text: t("Enter the OAuth Client ID.") };
+      return;
+    }
+    oauthState = "waiting";
+    accountStatus = { ok: true, text: t("Complete the sign-in in the browser…") };
+    try {
+      await api.oauthConnect($state.snapshot(account));
+      oauthState = "done";
+      accountStatus = { ok: true, text: t("Access authorized. Press “Save” to store it.") };
+    } catch (e) {
+      oauthState = "idle";
+      accountStatus = { ok: false, text: errorText(e) };
+    }
+  }
+
+  async function testAccount() {
+    busy = true;
+    accountStatus = null;
+    try {
+      accountStatus = { ok: true, text: await api.testAccount($state.snapshot(account), cleanPassword() || null) };
+    } catch (e) {
+      accountStatus = { ok: false, text: errorText(e) };
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function saveAccount() {
+    if (!account.email || !account.imapHost || !account.smtpHost) {
+      accountStatus = { ok: false, text: t("Fill in email, IMAP server and SMTP server.") };
+      return;
+    }
+    busy = true;
+    try {
+      const r = await api.saveAccount($state.snapshot(account), account.auth === "password" ? cleanPassword() || null : null);
+      await app.reloadConfig();
+      app.notify(r.inKeyring ? t("Account saved") : t("Account saved (keyring not available: credentials in the configuration file)"));
+      edit(r.id);
+      if (firstRun) app.settingsOpen = false;
+      await app.refreshAll();
+    } catch (e) {
+      accountStatus = { ok: false, text: errorText(e) };
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function deleteAccount() {
+    if (!saved || !confirm(t("Remove the account {0} from Yatagarasu?\nThe mail on the server is not touched.", saved.email))) return;
+    try {
+      await api.deleteAccount(saved.id);
+      await app.reloadConfig();
+      edit(app.accounts[0]?.id ?? null);
+      if (app.view.kind === "folder" && app.view.account === saved?.id) app.view = { kind: "unified" };
+      await app.refreshAll();
+      app.notify(t("Account removed"));
+    } catch (e) {
+      app.notify(errorText(e), "error");
+    }
+  }
+
+  // ---------- AI ----------
+  let providers = $state<AiProvider[]>(structuredClone($state.snapshot(app.config?.providers ?? [])));
+  let defaultProvider = $state<string | null>(app.config?.defaultProvider ?? null);
+  let aiStyle = $state(app.config?.aiStyle ?? "");
+  interface TestRun {
+    running: boolean;
+    out: { text: string; err: boolean }[];
+    ok?: boolean;
+    error?: string;
+    stream?: AiStream;
+    reply: string;
+  }
+  let tests = $state<Record<string, TestRun>>({});
+  let addOpen = $state(false);
+  const sandboxOk = app.config?.sandboxAvailable ?? false;
+  const isLinux = app.config?.platform === "linux";
+
+  let presets = $state<PresetInfo[]>([]);
+  // installed CLIs are looked up only when the Intelligence tab opens
+  let presetsAsked = false;
+  $effect(() => {
+    if (tab !== "ai" || presetsAsked) return;
+    presetsAsked = true;
+    api.aiPresets().then((p) => (presets = p)).catch(() => {});
+  });
+  const program = (cmd: string) => cmd.trim().split(/\s+/)[0]?.split("/").pop() ?? "";
+  /** CLIs found on the computer and not configured yet */
+  const detected = $derived(
+    presets.filter((pr) => pr.installed && !providers.some((p) => program(p.command) === program(pr.command))),
+  );
+  const sortedPresets = $derived([...presets].sort((a, b) => Number(b.installed) - Number(a.installed)));
+
+  function addProvider(preset?: { id?: string; name: string; command: string }) {
+    const base = preset?.name ?? t("New provider");
+    let id = preset?.id ?? (base.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "provider");
+    while (providers.some((p) => p.id === id)) id += "-2";
+    providers.push({ id, name: base, command: preset?.command ?? "", sandbox: true, allow: [] });
+    if (!defaultProvider) defaultProvider = id;
+    addOpen = false;
+  }
+
+  function removeProvider(id: string) {
+    providers = providers.filter((p) => p.id !== id);
+    if (defaultProvider === id) defaultProvider = providers[0]?.id ?? null;
+  }
+
+  /** The backend asks for confirmation with a native dialog for new commands or reduced isolation (AUD-007). */
+  async function saveAi(close = true): Promise<boolean> {
+    try {
+      await api.saveAiSettings($state.snapshot(providers), defaultProvider, aiStyle);
+    } catch (e) {
+      app.notify(errorText(e) === t("Change cancelled") ? t("Change cancelled: command not allowed") : errorText(e), "error");
+      return false;
+    }
+    await app.reloadConfig();
+    if (close) {
+      app.notify(t("AI settings saved"));
+      app.settingsOpen = false;
+    }
+    return true;
+  }
+
+  /**
+   * Interactive test: also shows the CLI's messages and lets the user answer,
+   * so the sign-in (e.g. Antigravity) happens inside the sandbox.
+   */
+  async function testProvider(p: AiProvider) {
+    if (!(await saveAi(false))) return;
+    tests[p.id] = { running: true, out: [], reply: "" };
+    const run = tests[p.id];
+    const push = (raw: string, err = false) => {
+      // the virtual terminal uses \r\n
+      const text = raw.replace(/\r\n?/g, "\n");
+      const last = run.out.at(-1);
+      if (last && last.err === err) last.text += text;
+      else run.out.push({ text, err });
+    };
+    const s = streamAi("", p.id, (chunk, err) => push(chunk, err), true);
+    run.stream = s;
+    try {
+      await s.done;
+      run.ok = true;
+      if (!run.out.some((o) => !o.err && o.text.trim())) push(t("(no output)"));
+    } catch (e) {
+      run.ok = false;
+      run.error = errorText(e);
+    } finally {
+      run.running = false;
+      run.stream = undefined;
+    }
+  }
+
+  async function sendReply(run: TestRun) {
+    if (!run.stream || !run.reply.trim()) return;
+    try {
+      await api.aiInput(run.stream.id, run.reply.trim());
+      run.out.push({ text: `\n› ${t("answer sent")}\n`, err: true });
+      run.reply = "";
+    } catch (e) {
+      app.notify(errorText(e), "error");
+    }
+  }
+
+  /** Text with the http(s) links separated, to make them clickable. */
+  function linkParts(text: string): { text: string; url: boolean }[] {
+    return text.split(/(https?:\/\/[^\s"'<>]+)/g).filter(Boolean).map((part) => ({ text: part, url: /^https?:\/\//.test(part) }));
+  }
+
+  // ---------- general ----------
+  let notifications = $state(app.config?.notifications ?? true);
+  let version = $state("");
+  getVersion().then((v) => (version = v)).catch(() => {});
+  let checking = $state(false);
+  async function checkNow() {
+    checking = true;
+    await app.checkUpdates(true);
+    checking = false;
+  }
+  let copied = $state(false);
+  /** diagnostics text, shown before copying it */
+  let diag = $state<string | null>(null);
+  let diagArea = $state<HTMLTextAreaElement>();
+  async function showDiagnostics() {
+    try {
+      diag = await app.diagnostics();
+    } catch (e) {
+      app.notify(t("Diagnostics not available: {0}", errorText(e)), "error");
+    }
+  }
+  // the copy starts directly from the click: WebKit refuses it after a wait
+  function copyDiagnostics() {
+    if (diag === null) return;
+    navigator.clipboard.writeText(diag).then(
+      () => {
+        copied = true;
+        setTimeout(() => (copied = false), 2500);
+      },
+      () => {
+        diagArea?.select();
+        app.notify(t("Copy failed: the text is selected, press Ctrl+C"), "error");
+      },
+    );
+  }
+  async function saveGeneral() {
+    try {
+      await api.savePreferences(notifications);
+      await app.reloadConfig();
+      app.notify(t("Preferences saved"));
+      app.settingsOpen = false;
+    } catch (e) {
+      app.notify(errorText(e), "error");
+    }
+  }
+</script>
+
+<div class="backdrop">
+  <div class="sheet" role="dialog" aria-label={t("Settings")}>
+    <header>
+      <div class="segmented">
+        <button class:on={tab === "account"} onclick={() => (tab = "account")}><Icon name="envelope" size={14} /> Account</button>
+        <button class:on={tab === "ai"} onclick={() => (tab = "ai")}><Icon name="sparkles" size={14} /> {t("Intelligence")}</button>
+        <button class:on={tab === "general"} onclick={() => (tab = "general")}><Icon name="gear" size={14} /> {t("General")}</button>
+      </div>
+      {#if !firstRun}
+        <button class="tb-btn close" aria-label={t("Close")} onclick={() => (app.settingsOpen = false)}><Icon name="close" size={16} /></button>
+      {/if}
+    </header>
+
+    <div class="content" class:split={tab === "account" && !firstRun}>
+      {#if tab === "account"}
+        {#if !firstRun}
+          <div class="acc-list">
+            {#each app.accounts as a (a.id)}
+              <button class="acc" class:on={editingId === a.id} onclick={() => edit(a.id)}>
+                <span class="av" style:background={avatarColor(a.email)}>{initials(a.name || a.email)}</span>
+                <span class="acc-txt">
+                  <b>{a.name || a.email}</b>
+                  <small>{a.auth === "oauth2" ? "OAuth2" : t("Password")}{a.hasSecret ? "" : ` · ${t("credentials missing")}`}</small>
+                </span>
+              </button>
+            {/each}
+            <button class="acc add" class:on={editingId === null} onclick={() => edit(null)}>
+              <span class="av plus"><Icon name="plus" size={14} /></span>
+              <span class="acc-txt"><b>{t("Add account")}</b></span>
+            </button>
+          </div>
+        {/if}
+
+        <div class="acc-form">
+          {#if firstRun}
+            <div class="welcome">
+              <img src="/favicon.png" alt="" />
+              <h2>{t("Welcome to Yatagarasu")}</h2>
+              <p>{t("Connect your mail account to get started.")}</p>
+            </div>
+          {/if}
+          {#if !saved}
+            <div class="presets">
+              {#each Object.keys(mailPresets) as name}
+                <button class="chip" onclick={() => applyPreset(name)}>{name}</button>
+              {/each}
+            </div>
+          {/if}
+          {#if hint && !quick}<p class="hint">{hint}</p>{/if}
+
+          <div class="form">
+            <label for="f-name">{t("Name")}</label>
+            <input id="f-name" class="field" bind:value={account.name} placeholder={t("John Smith")} />
+            <label for="f-email">Email</label>
+            <input id="f-email" class="field" type="email" bind:value={account.email} oninput={onEmail} placeholder={t("john@example.com")} />
+            {#if quick && cloud}
+              <span></span>
+              <div class="quick">
+                {#if builtin[cloud]}
+                  {#if oauthState === "waiting"}
+                    <div class="oauth-row">
+                      <div class="spinner"></div>
+                      <span>{t("Complete the sign-in in the browser…")}</span>
+                      <button class="btn" onclick={() => api.oauthCancel()}>{t("Cancel")}</button>
+                    </div>
+                  {:else}
+                    <button class="btn primary big" disabled={busy} onclick={quickSignIn}>
+                      {t("Sign in with {0}", cloudName(cloud))}
+                    </button>
+                    <p class="small-note">{t("The browser opens: sign in and authorize Yatagarasu. No password is needed here.")}</p>
+                  {/if}
+                {:else if cloud === "google" && !googleSetup}
+                  <div class="setup">
+                    <b>{t("Connect Gmail with an app password")}</b>
+                    <ol>
+                      <li>{t("Turn on")} <button class="link" onclick={() => open("https://myaccount.google.com/signinoptions/twosv")}>{t("2-Step Verification")}</button> {t("for your Google account, if it is not on yet.")}</li>
+                      <li>{t("Open")} <button class="link" onclick={() => open("https://myaccount.google.com/apppasswords")}>{t("App passwords")}</button>{t(", type “Yatagarasu” and press “Create”.")}</li>
+                      <li>{t("Copy the 16-letter password that appears and press “Continue”.")}</li>
+                    </ol>
+                    <p class="small-note">{t("It works only for Yatagarasu and you can revoke it whenever you want from the same page. It also covers the calendar.")}</p>
+                    <button class="btn primary" onclick={usePassword}>{t("Continue")}</button>
+                  </div>
+                {:else}
+                  <div class="setup">
+                    <b>{t("Sign-in with {0}: to set up only once", cloudName(cloud))}</b>
+                    <p>
+                      {t("Every mail client is registered with {0}. Register Yatagarasu once (free, about 10 minutes) and then all your {0} accounts connect with one click.", cloudName(cloud))}
+                    </p>
+                    {#if cloud === "google"}
+                      <ol>
+                        <li><button class="link" onclick={() => open("https://console.cloud.google.com/projectcreate")}>Google Cloud</button>: {t("create a project, for example “Yatagarasu”.")}</li>
+                        <li><button class="link" onclick={() => open("https://console.cloud.google.com/auth/overview")}>Google Auth Platform</button> → {t("“Get started”: app name “Yatagarasu”, your email, audience")} <b>{t("External")}</b>.</li>
+                        <li>{t("In “Audience” press")} <b>{t("Publish app")}</b> {t("(status “In production”): in testing mode Google expires the sign-in every 7 days.")}</li>
+                        <li><button class="link" onclick={() => open("https://console.cloud.google.com/auth/clients")}>{t("Clients")}</button> → {t("“Create client” → type")} <b>{t("Desktop app")}</b> → {t("Create →")} <b>{t("Download JSON")}</b>.</li>
+                        <li>{t("Import the downloaded file here.")}</li>
+                      </ol>
+                      <p class="small-note">{t("At the first sign-in Google warns that the app is not verified: it is yours, choose “Advanced” → “Go to Yatagarasu”.")}</p>
+                      <button class="btn primary" disabled={setupBusy} onclick={importGoogle}>{t("Import Google credentials…")}</button>
+                    {:else}
+                      <ol>
+                        <li><button class="link" onclick={() => open("https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade")}>Microsoft Entra</button> → {t("“App registrations” → “New registration”.")}</li>
+                        <li>{t("Supported account types:")} <b>{t("any organizational directory and personal Microsoft accounts")}</b>.</li>
+                        <li>{t("Redirect URI:")} <b>{t("Public client/native")}</b>, {t("value")} <code>http://localhost</code>.</li>
+                        <li>{t("Copy the")} <b>{t("Application (client) ID")}</b> {t("and paste it here.")}</li>
+                      </ol>
+                      <div class="reply">
+                        <input class="field mono" bind:value={msClientId} placeholder="00000000-0000-0000-0000-000000000000" spellcheck="false" />
+                        <button class="btn primary" disabled={setupBusy || !msClientId.trim()} onclick={saveMicrosoft}>{t("Save")}</button>
+                      </div>
+                    {/if}
+                  </div>
+                {/if}
+                <div class="alt">
+                  {#if cloud === "google" && !builtin.google && !googleSetup}<button class="link" onclick={() => (googleSetup = true)}>{t("Sign in with Google (advanced setup)")}</button> ·{:else if cloud === "google"}<button class="link" onclick={usePassword}>{t("Use an app password")}</button> ·{/if}
+                  <button class="link" onclick={() => (manual = true)}>{t("Manual settings")}</button>
+                </div>
+              </div>
+            {:else}
+            <label for="f-user">{t("User")}</label>
+            <input id="f-user" class="field" bind:value={account.username} />
+
+            <span class="lbl">{t("Sign-in")}</span>
+            <div class="segmented small">
+              <button class:on={account.auth === "password"} onclick={() => setAuth("password")}>{t("Password")}</button>
+              <button class:on={account.auth === "oauth2"} onclick={() => setAuth("oauth2")}>OAuth2</button>
+            </div>
+
+            {#if account.auth === "password"}
+              <label for="f-pass">{t("Password")}</label>
+              <input id="f-pass" class="field" type="password" bind:value={password} placeholder={saved?.hasSecret && saved.auth === "password" ? "•••••••• (invariata)" : ""} />
+            {:else if account.oauth}
+              <label for="f-oprov">Provider</label>
+              <select id="f-oprov" class="field" bind:value={account.oauth.provider}>
+                <option value="google">Google (Gmail, Workspace)</option>
+                <option value="microsoft">Microsoft (Outlook, 365)</option>
+                <option value="custom">{t("Custom")}</option>
+              </select>
+              <label for="f-cid">Client ID</label>
+              <input
+                id="f-cid"
+                class="field mono"
+                bind:value={account.oauth.clientId}
+                spellcheck="false"
+                placeholder={(account.oauth.provider === "google" || account.oauth.provider === "microsoft") && builtin[account.oauth.provider] ? "integrato in Yatagarasu (lascia vuoto)" : ""}
+              />
+              {#if account.oauth.clientId.trim() || account.oauth.provider === "custom" || !builtin[account.oauth.provider as "google" | "microsoft"]}
+              <label for="f-csec">Client secret</label>
+              <input
+                id="f-csec"
+                class="field mono"
+                value={account.oauth.clientSecret ?? ""}
+                oninput={(e) => (account.oauth!.clientSecret = (e.currentTarget as HTMLInputElement).value || null)}
+                placeholder={account.oauth.provider === "google" ? t("required by Google for desktop apps") : t("optional")}
+                spellcheck="false"
+              />
+              {/if}
+              {#if account.oauth.provider === "custom"}
+                <label for="f-aurl">{t("Authorization")}</label>
+                <input id="f-aurl" class="field mono" bind:value={account.oauth.authUrl} placeholder="https://…/authorize" />
+                <label for="f-turl">Token</label>
+                <input id="f-turl" class="field mono" bind:value={account.oauth.tokenUrl} placeholder="https://…/token" />
+                <label for="f-scope">Scope</label>
+                <input id="f-scope" class="field mono" bind:value={account.oauth.scope} />
+              {/if}
+              <span></span>
+              <div class="oauth-row">
+                {#if oauthState === "waiting"}
+                  <button class="btn" onclick={() => api.oauthCancel()}>{t("Cancel sign-in")}</button>
+                  <div class="spinner"></div>
+                {:else}
+                  <button class="btn primary" onclick={oauthLogin}>
+                    {oauthState === "done" || (saved?.auth === "oauth2" && saved.hasSecret) ? t("Sign in again") : t("Sign in with the browser")}
+                  </button>
+                  {#if oauthState === "done" || (saved?.auth === "oauth2" && saved.hasSecret)}<span class="ok-mark"><Icon name="check" size={13} /> {t("authorized")}</span>{/if}
+                {/if}
+              </div>
+              <span></span>
+              <p class="small-note">
+                {t("The redirect is")} <code>http://127.0.0.1</code> {t("on a random port (RFC 8252). The refresh token goes to the keyring, the access token stays in memory only.")}
+              </p>
+            {/if}
+
+            <div class="divider">{t("Incoming mail (IMAP)")}</div>
+            <label for="f-imap">Server</label>
+            <div class="server">
+              <input id="f-imap" class="field" bind:value={account.imapHost} placeholder={t("imap.example.com")} />
+              <input class="field port" type="number" bind:value={account.imapPort} />
+              <select class="field sec" bind:value={account.imapSecurity}>
+                <option value="tls">SSL/TLS</option>
+                <option value="starttls">STARTTLS</option>
+              </select>
+            </div>
+
+            <div class="divider">{t("Outgoing mail (SMTP)")}</div>
+            <label for="f-smtp">Server</label>
+            <div class="server">
+              <input id="f-smtp" class="field" bind:value={account.smtpHost} placeholder={t("smtp.example.com")} />
+              <input class="field port" type="number" bind:value={account.smtpPort} />
+              <select class="field sec" bind:value={account.smtpSecurity}>
+                <option value="tls">SSL/TLS</option>
+                <option value="starttls">STARTTLS</option>
+              </select>
+            </div>
+
+            <div class="divider">{t("Signature")}</div>
+            <span></span>
+            <textarea class="field area" bind:value={account.signature} placeholder={t("John Smith · Example Ltd.")}></textarea>
+            {/if}
+          </div>
+
+          {#if saved?.secretFallback}
+            <div class="status">
+              {t("The system keyring is not available: the credentials are saved in the configuration file (readable only by your user). Enable a keyring (KWallet, GNOME Keyring) and save the account again.")}
+            </div>
+          {/if}
+          {#if accountStatus}
+            <div class="status" class:ok={accountStatus.ok}>{accountStatus.text}</div>
+          {/if}
+        </div>
+      {:else if tab === "ai"}
+        <p class="intro">
+          {t("Yatagarasu works with any AI that has a command line, local or remote. The prompt is sent on stdin, or written to a private file whose path replaces {prompt_file} (or, not recommended, passed in place of {prompt}). The answer is read from stdout. Every new command must be approved in a system window.")}
+        </p>
+        <p class="intro warn-note">
+          {t("Email text can contain hostile instructions. With isolation on, the CLI does not see your home folder, the keyring or other apps: only its own configuration and the folders you allow.")}
+        </p>
+        {#if isLinux && !sandboxOk}
+          <p class="intro bad-note">
+            {t("bubblewrap is not available: install the bubblewrap package to use isolation, or turn it off for individual providers (not recommended).")}
+          </p>
+        {/if}
+
+        {#if detected.length}
+          <div class="detected">
+            <span>{t("Found on this computer:")}</span>
+            {#each detected as pr (pr.id)}
+              <button class="chip" title={pr.note} onclick={() => addProvider(pr)}><Icon name="plus" size={12} /> {pr.name}</button>
+            {/each}
+          </div>
+        {/if}
+
+        <div class="providers">
+          {#if !providers.length}
+            <p class="intro">{t("No providers: add one below. You can configure more than one and choose it each time from the AI panel.")}</p>
+          {/if}
+          {#each providers as p (p.id)}
+            {@const risk = providerRisk(p.command)}
+            <div class="provider">
+              <input type="radio" name="default" value={p.id} bind:group={defaultProvider} title={t("Default")} />
+              <div class="pfields">
+                <div class="name-row">
+                  <input class="field name" bind:value={p.name} />
+                  {#if risk === "safe"}
+                    <span class="risk safe" title={t("No tools: receives text only")}>{t("text only")}</span>
+                  {:else if risk === "agentic"}
+                    <span class="risk agentic" title={t("Can read files or use tools")}>{t("agentic")}</span>
+                  {:else}
+                    <span class="risk unknown" title={t("Check that this program has no access to files or tools")}>{t("to check")}</span>
+                  {/if}
+                  {#if p.sandbox && sandboxOk && isLinux}
+                    <span class="risk safe" title={t("Run with bubblewrap: no access to home")}>{t("isolated")}</span>
+                  {/if}
+                </div>
+                <div class="cmd">
+                  <Icon name="terminal" size={14} />
+                  <input class="field mono" bind:value={p.command} placeholder={'claude -p --tools ""'} spellcheck="false" />
+                </div>
+                <label class="check">
+                  <input type="checkbox" bind:checked={p.sandbox} />
+                  {t("Isolation (bubblewrap)")}{#if !isLinux}<span class="muted"> · {t("available on Linux only")}</span>{/if}
+                </label>
+                {#if p.sandbox}
+                  <input
+                    class="field mono small-field"
+                    value={p.allow.join(", ")}
+                    oninput={(e) => (p.allow = (e.currentTarget as HTMLInputElement).value.split(",").map((x) => x.trim()).filter(Boolean))}
+                    placeholder={t("Extra allowed folders, e.g. ~/Documents/Templates (optional)")}
+                    spellcheck="false"
+                  />
+                {/if}
+                {#if tests[p.id]}
+                  {@const run = tests[p.id]}
+                  <div class="test" class:ok={run.ok} class:bad={run.ok === false}>
+                    {#if run.running}<div class="tstatus"><div class="spinner"></div> {t("Running…")}</div>{/if}
+                    {#if run.out.length}
+                      <pre class="console">{#each run.out as o}<span class:log={o.err}>{#each linkParts(o.text) as part}{#if part.url}<button class="link" title={t("Open in the browser")} onclick={() => api.openLink(part.text).catch((e) => app.notify(errorText(e), "error"))}>{part.text}</button>{:else}{part.text}{/if}{/each}</span>{/each}</pre>
+                    {/if}
+                    {#if run.error}<div class="tstatus">{run.error}</div>{:else if run.ok}<div class="tstatus">✓ {t("It works")}</div>{/if}
+                    {#if run.running && /\{prompt(_file)?\}/.test(p.command)}
+                      <div class="reply">
+                        <input
+                          class="field mono"
+                          bind:value={run.reply}
+                          placeholder={t("If the CLI asks for a sign-in code, paste it here")}
+                          spellcheck="false"
+                          onkeydown={(e) => e.key === "Enter" && sendReply(run)}
+                        />
+                        <button class="btn small" disabled={!run.reply.trim()} onclick={() => sendReply(run)}>{t("Send")}</button>
+                      </div>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+              <div class="pactions">
+                {#if tests[p.id]?.running}
+                  <button class="btn small" onclick={() => tests[p.id].stream?.cancel()}>{t("Stop")}</button>
+                {:else}
+                  <button class="btn small" disabled={!p.command.trim()} onclick={() => testProvider(p)}>{t("Test")}</button>
+                {/if}
+                <button class="tb-btn" aria-label={t("Remove")} onclick={() => removeProvider(p.id)}><Icon name="trash" size={15} /></button>
+              </div>
+            </div>
+          {/each}
+        </div>
+
+        <div class="add">
+          <button class="btn" onclick={() => (addOpen = !addOpen)}><Icon name="plus" size={14} /> {t("Add provider")}</button>
+          {#if addOpen}
+            <div class="menu">
+              {#each sortedPresets as pr (pr.id)}
+                <button onclick={() => addProvider(pr)}>
+                  <b>{pr.name}</b><span>{pr.note}{#if pr.installed} · <em>{t("installed")}</em>{/if}</span><code>{pr.command}</code>
+                </button>
+              {/each}
+              <button onclick={() => addProvider()}><b>{t("Custom…")}</b><span>{t("Any command")}</span></button>
+            </div>
+          {/if}
+        </div>
+
+        <label class="style-label" for="ai-style">{t("Personal style")} <span>{t("(added to every request)")}</span></label>
+        <textarea id="ai-style" class="field area" bind:value={aiStyle} placeholder={t("E.g. Be informal with colleagues, sign as “Alex”, short replies.")}></textarea>
+      {:else}
+        <label class="check big">
+          <input type="checkbox" bind:checked={notifications} />
+          <span>
+            <b>{t("Notifications for new mail")}</b>
+            <small>{t("Yatagarasu stays connected to the Inbox of every account (IMAP IDLE) and shows a system notification with sender and subject.")}</small>
+          </span>
+        </label>
+
+        <div class="about">
+          <div>
+            <b>Yatagarasu {version}</b>
+            <small>{t("Updates are checked automatically at startup and every 6 hours; they are installed only if signed.")}</small>
+          </div>
+          <button class="btn" disabled={checking} onclick={checkNow}>{checking ? t("Checking…") : t("Check for updates")}</button>
+        </div>
+        <div class="about">
+          <div>
+            <b>{t("Report a problem")}</b>
+            <small>{t("Version, system, account servers and recent errors, to copy and paste into a message. It contains no email addresses, passwords or message content: read it before sending it.")}</small>
+          </div>
+          {#if diag === null}
+            <button class="btn" onclick={showDiagnostics}>{t("Show diagnostics")}</button>
+          {:else}
+            <button class="btn primary" onclick={copyDiagnostics}>{copied ? t("Copied") : t("Copy")}</button>
+          {/if}
+        </div>
+        {#if diag !== null}
+          <textarea class="field area diag" readonly bind:this={diagArea} value={diag} aria-label={t("Diagnostics")}></textarea>
+        {/if}
+      {/if}
+    </div>
+
+    <footer>
+      {#if tab === "account"}
+        {#if saved && !firstRun}
+          <button class="btn danger" disabled={busy} onclick={deleteAccount}>{t("Remove account")}</button>
+          <div class="grow"></div>
+        {/if}
+        {#if quick}
+          {#if busy}<div class="spinner"></div>{/if}
+        {:else}
+          <button class="btn" disabled={busy} onclick={testAccount}>{#if busy}<div class="spinner"></div>{/if} {t("Verify")}</button>
+          <button class="btn primary" disabled={busy} onclick={saveAccount}>{saved ? t("Save") : t("Add")}</button>
+        {/if}
+      {:else if tab === "ai"}
+        <button class="btn primary" onclick={() => saveAi()}>{t("Save")}</button>
+      {:else}
+        <button class="btn primary" onclick={saveGeneral}>{t("Save")}</button>
+      {/if}
+    </footer>
+  </div>
+</div>
+
+<style>
+  .backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.2);
+    display: grid;
+    place-items: center;
+    z-index: 60;
+  }
+  .sheet {
+    width: min(780px, calc(100vw - 60px));
+    max-height: calc(100vh - 60px);
+    background: var(--bg-elevated);
+    border-radius: 12px;
+    box-shadow: var(--shadow-sheet);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    animation: pop 0.22s cubic-bezier(0.2, 0.9, 0.3, 1.15);
+  }
+  @keyframes pop {
+    from {
+      transform: translateY(10px) scale(0.97);
+      opacity: 0;
+    }
+  }
+  header {
+    position: relative;
+    display: flex;
+    justify-content: center;
+    padding: 14px;
+    border-bottom: 0.5px solid var(--separator);
+  }
+  .close {
+    position: absolute;
+    right: 10px;
+    top: 12px;
+  }
+  .segmented {
+    display: flex;
+    padding: 2px;
+    border-radius: 8px;
+    background: var(--bg-input);
+  }
+  .segmented button {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 16px;
+    border-radius: 6px;
+    font-weight: 500;
+    color: var(--text-2);
+  }
+  .segmented button.on {
+    background: var(--bg-elevated);
+    color: var(--text);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12), 0 0 0 0.5px var(--separator);
+  }
+  .content {
+    overflow-y: auto;
+    padding: 18px 26px;
+  }
+  .welcome {
+    text-align: center;
+    margin-bottom: 14px;
+  }
+  .welcome img {
+    width: 64px;
+    height: 64px;
+  }
+  .welcome h2 {
+    margin: 6px 0 2px;
+    font-size: 19px;
+  }
+  .welcome p {
+    margin: 0;
+    color: var(--text-2);
+  }
+  .presets {
+    display: flex;
+    gap: 6px;
+    justify-content: center;
+    margin-bottom: 8px;
+  }
+  .chip {
+    height: 24px;
+    padding: 0 12px;
+    border-radius: 12px;
+    background: var(--bg-input);
+    font-size: 12px;
+    font-weight: 500;
+  }
+  .chip:hover {
+    background: var(--bg-selected-muted);
+  }
+  .hint {
+    text-align: center;
+    font-size: 12px;
+    color: var(--text-2);
+    margin: 4px 0 8px;
+  }
+  .form {
+    display: grid;
+    grid-template-columns: 90px 1fr;
+    gap: 8px 12px;
+    align-items: center;
+    margin-top: 12px;
+  }
+  .form label {
+    text-align: right;
+    color: var(--text-2);
+  }
+  .divider {
+    grid-column: 1 / -1;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-3);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    padding: 10px 0 0;
+    border-top: 0.5px solid var(--separator);
+    margin-top: 6px;
+  }
+  .server {
+    display: flex;
+    gap: 6px;
+  }
+  .port {
+    width: 74px;
+  }
+  .sec {
+    width: 120px;
+  }
+  .status {
+    margin-top: 14px;
+    padding: 9px 12px;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--danger) 12%, transparent);
+    color: var(--danger);
+    font-size: 12.5px;
+    white-space: pre-wrap;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  .status.ok {
+    background: color-mix(in srgb, #34c759 14%, transparent);
+    color: #248a3d;
+  }
+  .intro {
+    margin: 0 0 14px;
+    color: var(--text-2);
+    font-size: 12.5px;
+  }
+  code,
+  .mono {
+    font-family: ui-monospace, "JetBrains Mono", "SF Mono", monospace;
+    font-size: 12px;
+  }
+  .warn-note {
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--flag) 12%, transparent);
+  }
+  .name-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .risk {
+    flex-shrink: 0;
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    padding: 2px 7px;
+    border-radius: 5px;
+  }
+  .risk.safe {
+    color: #248a3d;
+    background: color-mix(in srgb, #34c759 16%, transparent);
+  }
+  .risk.agentic {
+    color: #c93400;
+    background: color-mix(in srgb, var(--flag) 18%, transparent);
+  }
+  .risk.unknown {
+    color: var(--text-2);
+    background: var(--bg-selected-muted);
+  }
+  .providers {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .provider {
+    display: flex;
+    gap: 10px;
+    align-items: flex-start;
+    padding: 10px;
+    border-radius: 10px;
+    background: var(--bg-input);
+  }
+  .provider input[type="radio"] {
+    margin-top: 8px;
+    accent-color: var(--accent);
+  }
+  .pfields {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .pfields .field {
+    background: var(--bg-elevated);
+  }
+  .name {
+    font-weight: 600;
+  }
+  .cmd {
+    position: relative;
+  }
+  .cmd :global(svg) {
+    position: absolute;
+    left: 9px;
+    top: 8px;
+    color: var(--text-3);
+  }
+  .cmd .field {
+    padding-left: 30px;
+  }
+  .test {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-2);
+  }
+  .test .tstatus {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    white-space: pre-wrap;
+    font-family: ui-monospace, monospace;
+    max-height: 120px;
+    overflow: auto;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  .console {
+    margin: 0;
+    padding: 8px 10px;
+    border-radius: 7px;
+    background: var(--bg-selected-muted);
+    color: var(--text);
+    font: 11.5px/1.45 ui-monospace, monospace;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 180px;
+    overflow: auto;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  .console .log {
+    color: var(--text-2);
+  }
+  .console .link {
+    display: inline;
+    padding: 0;
+    font: inherit;
+    color: var(--accent);
+    text-decoration: underline;
+    text-align: left;
+    word-break: break-all;
+  }
+  .reply {
+    display: flex;
+    gap: 6px;
+  }
+  .reply .field {
+    flex: 1;
+  }
+  .detected {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 12px;
+    font-size: 12.5px;
+    color: var(--text-2);
+  }
+  .detected .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .test.ok {
+    color: #248a3d;
+  }
+  .test.bad {
+    color: var(--danger);
+  }
+  .pactions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+  .btn.small {
+    height: 26px;
+    padding: 0 10px;
+  }
+  .add {
+    position: relative;
+    margin: 12px 0 18px;
+  }
+  .menu {
+    position: absolute;
+    top: 34px;
+    left: 0;
+    z-index: 5;
+    width: 380px;
+    padding: 5px;
+    border-radius: 10px;
+    background: var(--bg-elevated);
+    box-shadow: var(--shadow-sheet);
+    display: flex;
+    flex-direction: column;
+  }
+  .menu button {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 0 8px;
+    text-align: left;
+    padding: 6px 10px;
+    border-radius: 6px;
+  }
+  .menu button span {
+    color: var(--text-2);
+    font-size: 12px;
+  }
+  .menu button code {
+    grid-column: 1 / -1;
+    color: var(--text-3);
+    font-size: 11px;
+  }
+  .menu button:hover {
+    background: var(--accent);
+    color: #fff;
+  }
+  .menu button em {
+    font-style: normal;
+    font-weight: 600;
+    color: #248a3d;
+  }
+  .menu button:hover em,
+  .menu button:hover span,
+  .menu button:hover code {
+    color: rgba(255, 255, 255, 0.8);
+  }
+  .style-label {
+    display: block;
+    font-weight: 600;
+    margin-bottom: 6px;
+  }
+  .style-label span {
+    font-weight: 400;
+    color: var(--text-2);
+  }
+  .area {
+    height: 70px;
+    padding: 8px 10px;
+    resize: vertical;
+  }
+  footer {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    padding: 12px 18px;
+    border-top: 0.5px solid var(--separator);
+  }
+
+  .content.split {
+    display: grid;
+    grid-template-columns: 190px 1fr;
+    gap: 18px;
+    padding-left: 14px;
+  }
+  .acc-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    border-right: 0.5px solid var(--separator);
+    padding-right: 12px;
+  }
+  .acc {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    text-align: left;
+    min-width: 0;
+  }
+  .acc:hover {
+    background: var(--bg-hover);
+  }
+  .acc.on {
+    background: var(--bg-selected-muted);
+  }
+  .av {
+    width: 28px;
+    height: 28px;
+    flex-shrink: 0;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    color: #fff;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .av.plus {
+    background: var(--bg-input);
+    color: var(--text-2);
+  }
+  .acc-txt {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .acc-txt b,
+  .acc-txt small {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .acc-txt b {
+    font-weight: 600;
+    font-size: 12.5px;
+  }
+  .acc-txt small {
+    color: var(--text-2);
+    font-size: 11px;
+  }
+  .acc-form {
+    min-width: 0;
+  }
+  .lbl {
+    text-align: right;
+    color: var(--text-2);
+  }
+  .segmented.small {
+    justify-self: start;
+  }
+  .segmented.small button {
+    height: 22px;
+    padding: 0 12px;
+    font-size: 12px;
+  }
+  .oauth-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .ok-mark {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: #248a3d;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .quick {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    margin-top: 4px;
+  }
+  .btn.big {
+    height: 34px;
+    padding: 0 18px;
+    font-size: 13.5px;
+  }
+  .setup {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 12px 14px;
+    border-radius: 10px;
+    background: var(--bg-selected-muted);
+    font-size: 12.5px;
+    line-height: 1.45;
+  }
+  .setup p,
+  .setup ol {
+    margin: 0;
+  }
+  .setup ol {
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .setup .reply {
+    align-self: stretch;
+  }
+  .link {
+    display: inline;
+    padding: 0;
+    font: inherit;
+    color: var(--accent);
+  }
+  .link:hover {
+    text-decoration: underline;
+  }
+  .alt {
+    font-size: 12px;
+    color: var(--text-2);
+  }
+  .small-note {
+    margin: 0;
+    font-size: 11.5px;
+    color: var(--text-2);
+  }
+  .bad-note {
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--danger) 12%, transparent);
+    color: var(--danger);
+  }
+  .check {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12.5px;
+    color: var(--text-2);
+  }
+  .check input {
+    accent-color: var(--accent);
+  }
+  .check.big {
+    align-items: flex-start;
+    gap: 10px;
+    padding: 6px 4px;
+  }
+  .check.big input {
+    margin-top: 3px;
+  }
+  .check.big span {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .check.big b {
+    color: var(--text);
+    font-size: 13px;
+  }
+  .about {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    margin-top: 14px;
+    padding: 12px 4px 0;
+    border-top: 0.5px solid var(--separator);
+  }
+  .about div {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .about b {
+    font-size: 13px;
+  }
+  .about small {
+    color: var(--text-2);
+    font-size: 11.5px;
+    line-height: 1.4;
+  }
+  .diag {
+    width: 100%;
+    height: 150px;
+    margin-top: 10px;
+    font: 11px/1.45 ui-monospace, monospace;
+    white-space: pre;
+  }
+  .about .btn {
+    flex-shrink: 0;
+  }
+  .muted {
+    color: var(--text-3);
+  }
+  .small-field {
+    height: 26px;
+    font-size: 11.5px;
+  }
+  .grow {
+    flex: 1;
+  }
+  .btn.danger {
+    color: var(--danger);
+  }
+</style>

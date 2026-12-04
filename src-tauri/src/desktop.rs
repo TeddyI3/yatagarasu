@@ -1,0 +1,126 @@
+//! Desktop integration without extra plugins: opening links in the browser,
+//! "show in folder" and system notifications (D-Bus on Linux).
+//! No shell: programs receive the URL as a single argument.
+
+use std::{path::Path, process::Command};
+use url::Url;
+
+/// Opens only well-formed http(s)/mailto URLs in the default browser.
+pub fn open_url(raw: &str) -> Result<(), String> {
+    let url = Url::parse(raw).map_err(|_| tr!("Invalid address"))?;
+    if !matches!(url.scheme(), "http" | "https" | "mailto") {
+        return Err(tr!("Link type not allowed"));
+    }
+    launch(url.as_str())
+}
+
+fn launch(target: &str) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(target);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(target);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", target]);
+        c
+    };
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(reap)
+        .map_err(|e| tr!("Could not open the browser: {0}", e))
+}
+
+/// Waits for the child process in a thread: without `wait()` it would stay
+/// `<defunct>` as long as Yatagarasu is open.
+fn reap(mut child: std::process::Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+}
+
+/// Shows a file in the file manager (selected, if possible).
+pub fn reveal(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let uri = Url::from_file_path(path).map_err(|_| tr!("Invalid path"))?;
+        let shown = dbus::blocking::Connection::new_session().ok().and_then(|c| {
+            let proxy = c.with_proxy("org.freedesktop.FileManager1", "/org/freedesktop/FileManager1", std::time::Duration::from_secs(3));
+            proxy
+                .method_call::<(), _, _, _>("org.freedesktop.FileManager1", "ShowItems", (vec![uri.to_string()], ""))
+                .ok()
+        });
+        if shown.is_some() {
+            return Ok(());
+        }
+        launch(&path.parent().unwrap_or(path).to_string_lossy())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg("-R").arg(path).spawn().map(reap).map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer").arg(format!("/select,{}", path.display())).spawn().map(reap).map_err(|e| e.to_string())
+    }
+}
+
+/// System notification. On Linux it uses org.freedesktop.Notifications; the text
+/// is passed as data, but notification servers interpret a subset of markup,
+/// so we neutralize it.
+pub fn notify(title: &str, body: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        use dbus::arg::{PropMap, Variant};
+        use std::sync::{Mutex, OnceLock};
+        // one session bus connection for the whole app, recreated only if it drops
+        static BUS: OnceLock<Mutex<Option<dbus::blocking::Connection>>> = OnceLock::new();
+        let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let send = |c: &dbus::blocking::Connection| {
+            let proxy = c.with_proxy("org.freedesktop.Notifications", "/org/freedesktop/Notifications", std::time::Duration::from_secs(3));
+            let mut hints = PropMap::new();
+            hints.insert("desktop-entry".into(), Variant(Box::new("yatagarasu".to_string())));
+            hints.insert("category".into(), Variant(Box::new("email.arrived".to_string())));
+            proxy
+                .method_call::<(u32,), _, _, _>(
+                    "org.freedesktop.Notifications",
+                    "Notify",
+                    ("Yatagarasu", 0u32, "mail-unread", esc(title), esc(body), Vec::<String>::new(), hints, -1i32),
+                )
+                .is_ok()
+        };
+        let mut bus = BUS.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(c) = bus.as_ref()
+            && send(c) {
+                return;
+            }
+        *bus = dbus::blocking::Connection::new_session().ok();
+        if let Some(c) = bus.as_ref() {
+            send(c);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (title, body);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_web_links_open() {
+        assert!(super::open_url("file:///etc/passwd").is_err());
+        assert!(super::open_url("javascript:alert(1)").is_err());
+        assert!(super::open_url("smb://host/share").is_err());
+    }
+}

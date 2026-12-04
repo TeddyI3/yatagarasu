@@ -1,0 +1,1163 @@
+#[macro_use]
+mod i18n;
+mod ai;
+mod attachments;
+mod cache;
+mod calendar;
+mod config;
+mod desktop;
+mod idle;
+mod mail;
+mod oauth;
+mod sandbox;
+mod smtp;
+mod update;
+#[cfg(test)]
+mod e2e_test;
+
+use attachments::{AttachState, AttachmentRef};
+use config::{Account, AiProvider, AppConfig, AuthKind};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use tauri::{webview::NewWindowResponse, AppHandle, DragDropEvent, Emitter, Manager, State, Url, WindowEvent};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+type Res<T> = Result<T, String>;
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Res<T> + Send + 'static) -> Res<T> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| e.to_string())?
+}
+
+fn imap(app: &AppHandle) -> State<'_, mail::ImapState> {
+    app.state::<mail::ImapState>()
+}
+
+fn with_imap<T: Send + 'static>(
+    app: AppHandle,
+    account: String,
+    f: impl Fn(&mut mail::Imap) -> Res<T> + Send + 'static,
+) -> impl std::future::Future<Output = Res<T>> {
+    blocking(move || imap(&app).with(&account, f))
+}
+
+/// Like `with_imap`, on the background connection (see `mail::ImapState`).
+fn with_imap_bg<T: Send + 'static>(
+    app: AppHandle,
+    account: String,
+    f: impl Fn(&mut mail::Imap) -> Res<T> + Send + 'static,
+) -> impl std::future::Future<Output = Res<T>> {
+    blocking(move || imap(&app).with_lane(&account, mail::Lane::Background, f))
+}
+
+// ---------- configuration ----------
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PublicAccount {
+    #[serde(flatten)]
+    account: Account,
+    /// password or token available
+    has_secret: bool,
+    /// secret in the configuration file because the keyring is missing
+    secret_fallback: bool,
+}
+
+/// Configuration sent to the UI: without passwords or tokens.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PublicConfig {
+    accounts: Vec<PublicAccount>,
+    providers: Vec<AiProvider>,
+    default_provider: Option<String>,
+    ai_style: String,
+    notifications: bool,
+    /// bubblewrap usable to isolate AI CLIs
+    sandbox_available: bool,
+    /// linux | macos | windows
+    platform: &'static str,
+    /// built-in OAuth credentials available (one-click sign-in)
+    oauth_clients: OAuthClients,
+}
+
+#[derive(Serialize)]
+struct OAuthClients {
+    google: bool,
+    microsoft: bool,
+}
+
+#[tauri::command]
+async fn get_config() -> Res<PublicConfig> {
+    blocking(|| Ok(public_config())).await
+}
+
+fn public_config() -> PublicConfig {
+        let cfg = config::load();
+        PublicConfig {
+            accounts: cfg
+                .accounts
+                .into_iter()
+                .map(|a| PublicAccount {
+                    has_secret: config::has_secret(&a),
+                    secret_fallback: config::uses_fallback_password(&a),
+                    account: Account { fallback_password: None, ..a },
+                })
+                .collect(),
+            providers: cfg.providers,
+            default_provider: cfg.default_provider,
+            ai_style: cfg.ai_style,
+            notifications: cfg.notifications,
+            sandbox_available: sandbox::available(),
+            platform: std::env::consts::OS,
+            oauth_clients: OAuthClients {
+                google: oauth::app_client("google").is_some(),
+                microsoft: oauth::app_client("microsoft").is_some(),
+            },
+        }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Boot {
+    config: PublicConfig,
+    /// folders from the cache, per account (missing = never synced)
+    folders: HashMap<String, Vec<mail::Folder>>,
+    /// first page of each account's Inbox, from the cache
+    inbox: HashMap<String, mail::MessagePage>,
+}
+
+/// Startup in a single call: configuration, folders and the first page of the
+/// Inbox from the cache. The list is drawn without waiting for 1 + 2N requests.
+/// `limit`: page size with a single account; `unified_limit`: per account in
+/// the unified mailbox.
+#[tauri::command]
+async fn bootstrap(app: AppHandle, limit: u32, unified_limit: u32) -> Res<Boot> {
+    blocking(move || {
+        let config = public_config();
+        let cache = mail_cache(&app);
+        let ids: Vec<String> = config.accounts.iter().filter(|a| a.has_secret).map(|a| a.account.id.clone()).collect();
+        let per_account = if ids.len() == 1 { limit } else { unified_limit }.min(200);
+        let mut folders = HashMap::new();
+        let mut inbox = HashMap::new();
+        for id in ids {
+            let Some(list) = cache.folders(&id) else { continue };
+            let path = list.iter().find(|f| f.role.as_deref() == Some("inbox")).map(|f| f.path.clone());
+            if let Some(page) = path.and_then(|p| cache.page(&id, &p, 0, per_account)) {
+                inbox.insert(id.clone(), tag(&id, page));
+            }
+            folders.insert(id, list);
+        }
+        Ok(Boot { config, folders, inbox })
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountInput {
+    account: Account,
+    /// `None` = keep the existing password (ignored for OAuth2)
+    password: Option<String>,
+}
+
+fn normalized(mut a: Account) -> Res<Account> {
+    a.fallback_password = None;
+    if a.username.trim().is_empty() {
+        a.username = a.email.clone();
+    }
+    if a.auth == AuthKind::Oauth2 {
+        let o = a.oauth.as_ref().ok_or("configurazione OAuth mancante")?;
+        let mut n = oauth::normalize(o)?;
+        if o.client_id.trim().is_empty() {
+            // built-in credentials: do not copy them into the account
+            n.client_id = String::new();
+            n.client_secret = None;
+        }
+        a.oauth = Some(n);
+    } else {
+        a.oauth = None;
+    }
+    Ok(a)
+}
+
+/// Saved credentials (password, refresh/access token) can be used only
+/// towards the same servers, with the same user and the same OAuth provider:
+/// otherwise an IPC request could redirect them to a host chosen by whoever
+/// sends it (AUD-012).
+fn same_endpoint(a: &Account, b: &Account) -> bool {
+    let host = |h: &str| h.trim().trim_end_matches('.').to_ascii_lowercase();
+    host(&a.imap_host) == host(&b.imap_host)
+        && host(&a.smtp_host) == host(&b.smtp_host)
+        && a.imap_port == b.imap_port
+        && a.smtp_port == b.smtp_port
+        && a.username.trim() == b.username.trim()
+        && a.auth == b.auth
+        && a.oauth.as_ref().map(|o| (&o.token_url, &o.client_id)) == b.oauth.as_ref().map(|o| (&o.token_url, &o.client_id))
+}
+
+fn missing_secret(kind: &AuthKind) -> String {
+    match kind {
+        AuthKind::Password => tr!("Enter the password (server or user changed)"),
+        AuthKind::Oauth2 => tr!("Press “Sign in” to authorize the account"),
+    }
+}
+
+#[tauri::command]
+async fn test_account(input: AccountInput) -> Res<String> {
+    blocking(move || {
+        let mut account = normalized(input.account)?;
+        let fresh = input.password.filter(|p| !p.is_empty() && account.auth == AuthKind::Password);
+        let creds = match fresh {
+            Some(p) => mail::Creds::Password(p),
+            None if account.auth == AuthKind::Oauth2 && oauth::has_pending(&account.id) => mail::creds_for(&account)?,
+            None => {
+                // saved credentials: only towards the same servers
+                let cfg = config::load();
+                let saved = cfg.account(&account.id).map_err(|_| missing_secret(&account.auth))?;
+                if !same_endpoint(saved, &account) {
+                    return Err(missing_secret(&account.auth));
+                }
+                account.fallback_password = saved.fallback_password.clone();
+                mail::creds_for(&account)?
+            }
+        };
+        let mut s = mail::connect(&account, &creds)?;
+        let n = s.list(Some(""), Some("*")).map(|l| l.len()).unwrap_or(0);
+        let _ = s.logout();
+        Ok(tr!("Connection successful · {0} folders", n))
+    })
+    .await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedAccount {
+    id: String,
+    in_keyring: bool,
+}
+
+#[tauri::command]
+async fn save_account(app: AppHandle, input: AccountInput) -> Res<SavedAccount> {
+    let saved = blocking(move || {
+        let mut cfg = config::load();
+        let mut account = normalized(input.account)?;
+        let draft_id = account.id.clone();
+        let previous = cfg.accounts.iter().position(|a| a.id == account.id && !a.id.is_empty());
+        if previous.is_none() {
+            account.id = config::new_account_id(&cfg.accounts);
+        }
+        let prev = previous.map(|i| cfg.accounts[i].clone());
+        let moved = prev.as_ref().is_some_and(|p| !same_endpoint(p, &account));
+
+        // secret to save: new password, OAuth token just obtained, or the existing
+        // one — the latter only if server, user and provider do not change (AUD-012)
+        let fresh = match account.auth {
+            AuthKind::Password => input.password.filter(|p| !p.is_empty()),
+            AuthKind::Oauth2 => oauth::take_pending(&draft_id),
+        };
+        let secret = match (fresh, &prev) {
+            (Some(s), _) => s,
+            (None, Some(p)) if same_endpoint(p, &account) => config::secret_for(p).map_err(|_| missing_secret(&account.auth))?,
+            (None, _) => return Err(missing_secret(&account.auth)),
+        };
+        let in_keyring = config::store_secret(&account.id, &secret);
+        if !in_keyring {
+            account.fallback_password = Some(secret);
+        }
+        oauth::forget(&draft_id);
+        oauth::invalidate(&account.id);
+        calendar::forget(&account.id);
+        match previous {
+            Some(i) => cfg.accounts[i] = account.clone(),
+            None => cfg.accounts.push(account.clone()),
+        }
+        config::save(&cfg)?;
+        Ok((SavedAccount { id: account.id, in_keyring }, moved))
+    })
+    .await?;
+    let (saved, moved) = saved;
+    if moved {
+        // another server or another user: the cache is no longer valid
+        let (app2, id) = (app.clone(), saved.id.clone());
+        blocking(move || {
+            mail_cache(&app2).purge_account(&id);
+            Ok(())
+        })
+        .await?;
+    }
+    imap(&app).reset(&saved.id);
+    app.state::<idle::Watchers>().restart(&app, &saved.id);
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn delete_account(app: AppHandle, id: String) -> Res<()> {
+    let id2 = id.clone();
+    blocking(move || {
+        let mut cfg = config::load();
+        let Some(i) = cfg.accounts.iter().position(|a| a.id == id2) else { return Ok(()) };
+        let removed = cfg.accounts.remove(i);
+        config::save(&cfg)?;
+        config::delete_secret(&removed);
+        oauth::forget(&removed.id);
+        calendar::forget(&removed.id);
+        Ok(())
+    })
+    .await?;
+    let (app2, id2) = (app.clone(), id.clone());
+    blocking(move || {
+        mail_cache(&app2).purge_account(&id2);
+        Ok(())
+    })
+    .await?;
+    imap(&app).reset(&id);
+    app.state::<idle::Watchers>().sync(&app);
+    Ok(())
+}
+
+/// OAuth2 sign-in in the system browser; the token stays pending until the
+/// account is saved.
+#[tauri::command]
+async fn oauth_connect(account: Account) -> Res<()> {
+    blocking(move || {
+        let settings = account.oauth.clone().ok_or("configurazione OAuth mancante")?;
+        oauth::authorize(&account.id, &settings, account.email.trim(), desktop::open_url)
+    })
+    .await
+}
+
+/// Imports the Google credentials JSON chosen with the native dialog: the
+/// webview passes no paths.
+#[tauri::command]
+async fn oauth_import_google(app: AppHandle) -> Res<bool> {
+    let picked = tokio::task::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_title(i18n::t("Google OAuth credentials (client_secret_….json)"))
+            .add_filter("JSON", &["json"])
+            .blocking_pick_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(path) = picked.and_then(|f| f.into_path().ok()) else { return Ok(false) };
+    let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > 64 * 1024 {
+        return Err(tr!("Invalid file"));
+    }
+    let json = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    oauth::import_google_client(&json)?;
+    Ok(true)
+}
+
+#[tauri::command]
+fn oauth_set_microsoft(client_id: String) -> Res<()> {
+    oauth::set_microsoft_client(&client_id)
+}
+
+#[tauri::command]
+fn oauth_cancel() {
+    oauth::cancel();
+}
+
+#[tauri::command]
+async fn save_preferences(app: AppHandle, notifications: bool) -> Res<()> {
+    let mut cfg = config::load();
+    cfg.notifications = notifications;
+    config::save(&cfg)?;
+    app.state::<idle::Watchers>().sync(&app);
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AiSettings {
+    providers: Vec<AiProvider>,
+    default_provider: Option<String>,
+    ai_style: String,
+}
+
+/// Every new command, or one with reduced isolation, must be confirmed in a
+/// NATIVE dialog: even a hypothetical XSS in the webview could not click it (AUD-007).
+#[tauri::command]
+async fn save_ai_settings(app: AppHandle, settings: AiSettings) -> Res<()> {
+    let mut cfg: AppConfig = config::load();
+    let changes = ai_changes_needing_approval(&cfg.providers, &settings.providers);
+    if !changes.is_empty() {
+        let list = changes.join("\n");
+        let allowed = tokio::task::spawn_blocking(move || {
+            app.dialog()
+                .message(tr!(
+                    "For AI features Yatagarasu will run on your computer:\n\n{0}\n\nThe text of your emails will be passed to this program. Allow only commands you trust.",
+                    list
+                ))
+                .title(i18n::t("Allow a new AI command?"))
+                .kind(MessageDialogKind::Warning)
+                .buttons(MessageDialogButtons::OkCancelCustom(tr!("Allow"), tr!("Cancel")))
+                .blocking_show()
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if !allowed {
+            return Err(tr!("Change cancelled"));
+        }
+    }
+    cfg.providers = settings.providers;
+    cfg.default_provider = settings.default_provider;
+    cfg.ai_style = settings.ai_style;
+    config::save(&cfg)
+}
+
+/// New commands and relaxed isolation (turned off or folders added): these
+/// are privilege escalations and require confirmation.
+fn ai_changes_needing_approval(old: &[AiProvider], new: &[AiProvider]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    new.iter()
+        .filter(|p| !p.command.trim().is_empty())
+        .filter_map(|p| {
+            let cmd = p.command.trim();
+            let prev: Vec<&AiProvider> = old.iter().filter(|o| o.command.trim() == cmd).collect();
+            let line = if prev.is_empty() {
+                format!("  {cmd}{}", if p.sandbox { String::new() } else { format!("\n    ⚠ {}", i18n::t("without isolation")) })
+            } else if !p.sandbox && prev.iter().all(|o| o.sandbox) {
+                format!("  {cmd}\n    ⚠ {}", i18n::t("isolation turned off: it will be able to read all your files"))
+            } else {
+                let new_paths: Vec<&str> = p
+                    .allow
+                    .iter()
+                    .map(|a| a.trim())
+                    .filter(|a| !a.is_empty() && prev.iter().all(|o| !o.allow.iter().any(|x| x.trim() == *a)))
+                    .collect();
+                if new_paths.is_empty() || !p.sandbox {
+                    return None;
+                }
+                format!("  {cmd}\n    {} {}", i18n::t("access to:"), new_paths.join(", "))
+            };
+            seen.insert(line.clone()).then_some(line)
+        })
+        .collect()
+}
+
+// ---------- mail ----------
+
+fn tag(account: &str, mut page: mail::MessagePage) -> mail::MessagePage {
+    for m in page.messages.iter_mut() {
+        m.account = account.to_string();
+    }
+    page
+}
+
+fn mail_cache(app: &AppHandle) -> State<'_, cache::Cache> {
+    app.state::<cache::Cache>()
+}
+
+/// Folders saved in the cache, to show immediately (`None` = never synced).
+#[tauri::command]
+async fn cached_folders(app: AppHandle, account: String) -> Res<Option<Vec<mail::Folder>>> {
+    blocking(move || Ok(mail_cache(&app).folders(&account))).await
+}
+
+#[tauri::command]
+async fn list_folders(app: AppHandle, account: String) -> Res<Vec<mail::Folder>> {
+    blocking(move || {
+        let folders = imap(&app).with_lane(&account, mail::Lane::Background, mail::list_folders)?;
+        mail_cache(&app).set_folders(&account, &folders);
+        Ok(folders)
+    })
+    .await
+}
+
+// ---------- calendar ----------
+
+/// Calendars of every account (`force`: redo the discovery on the server).
+#[tauri::command]
+async fn calendar_list(force: bool) -> Res<calendar::CalendarList> {
+    blocking(move || Ok(calendar::list(force))).await
+}
+
+/// Events (occurrences already expanded) between two instants in milliseconds.
+#[tauri::command]
+async fn calendar_events(from: i64, to: i64) -> Res<calendar::EventList> {
+    blocking(move || Ok(calendar::events(from, to))).await
+}
+
+#[tauri::command]
+async fn calendar_create(account: String, calendar: String, draft: calendar::EventDraft) -> Res<()> {
+    blocking(move || calendar::create(&account, &calendar, &draft)).await
+}
+
+#[tauri::command]
+async fn calendar_update(
+    account: String,
+    href: String,
+    etag: Option<String>,
+    occurrence: Option<i64>,
+    draft: calendar::EventDraft,
+) -> Res<()> {
+    blocking(move || calendar::update(&account, &href, etag.as_deref(), occurrence, &draft)).await
+}
+
+/// Deletes an event; with `occurrence` only that occurrence of the series.
+#[tauri::command]
+async fn calendar_delete(account: String, href: String, etag: Option<String>, occurrence: Option<i64>) -> Res<()> {
+    blocking(move || calendar::delete(&account, &href, etag.as_deref(), occurrence)).await
+}
+
+/// Guarantees an Archive folder (creates it if missing) and returns the folders.
+#[tauri::command]
+async fn ensure_archive(app: AppHandle, account: String) -> Res<Vec<mail::Folder>> {
+    blocking(move || {
+        let folders = imap(&app).with(&account, mail::ensure_archive)?;
+        mail_cache(&app).set_folders(&account, &folders);
+        Ok(folders)
+    })
+    .await
+}
+
+/// Unread count of a single folder: after an IDLE event this is enough, not
+/// the whole folder tree.
+#[tauri::command]
+async fn folder_unread(app: AppHandle, account: String, path: String) -> Res<u32> {
+    blocking(move || {
+        let n = imap(&app).with_lane(&account, mail::Lane::Background, |s| mail::folder_unread(s, &path))?;
+        mail_cache(&app).set_folder_unread(&account, &path, n);
+        Ok(n)
+    })
+    .await
+}
+
+/// Special folders known from the cache (they avoid a LIST on every operation).
+fn roles(app: &AppHandle, account: &str) -> mail::Roles {
+    mail_cache(app).folders(account).map(|f| mail::Roles::from_folders(&f)).unwrap_or_default()
+}
+
+/// Page of messages from the cache, to show immediately (`None` = folder never synced).
+#[tauri::command]
+async fn cached_messages(app: AppHandle, account: String, folder: String, offset: u32, limit: u32) -> Res<Option<mail::MessagePage>> {
+    let id = account.clone();
+    let page = blocking(move || Ok(mail_cache(&app).page(&account, &folder, offset, limit))).await?;
+    Ok(page.map(|p| tag(&id, p)))
+}
+
+/// Prefetches in progress, so as not to start two on the same folder.
+#[derive(Default)]
+struct Prefetching(std::sync::Mutex<HashSet<(String, String)>>);
+
+/// Prefetches in the background (dedicated connection) the recent messages of
+/// the page just synced, so opening them is instant.
+fn schedule_prefetch(app: &AppHandle, account: &str, folder: &str, page: &mail::MessagePage) {
+    let key = (account.to_string(), folder.to_string());
+    if !app.state::<Prefetching>().0.lock().unwrap().insert(key.clone()) {
+        return;
+    }
+    let candidates: Vec<u32> = page
+        .messages
+        .iter()
+        .filter(|m| m.size <= mail::PREFETCH_MAX_SIZE)
+        .take(40)
+        .map(|m| m.uid)
+        .collect();
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (account, folder) = &key;
+        let cache = mail_cache(&app);
+        let todo = cache.missing_bodies(account, folder, &candidates);
+        if !todo.is_empty() {
+            // one session, one EXAMINE, then the connection closes: it does not
+            // stay open for hours doing nothing
+            let st = imap(&app);
+            let _ = st.with_lane(account, mail::Lane::Prefetch, |s| mail::prefetch(s, &cache, account, folder, &todo));
+            st.close_lane(account, mail::Lane::Prefetch);
+        }
+        app.state::<Prefetching>().0.lock().unwrap().remove(&key);
+    });
+}
+
+#[tauri::command]
+async fn list_messages(
+    app: AppHandle,
+    account: String,
+    folder: String,
+    offset: u32,
+    limit: u32,
+    background: Option<bool>,
+) -> Res<mail::MessagePage> {
+    let id = account.clone();
+    let path = folder.clone();
+    let app2 = app.clone();
+    let run = move |s: &mut mail::Imap| mail::sync_page(s, &mail_cache(&app2), &id, &folder, offset, limit);
+    let page = if background.unwrap_or(false) {
+        with_imap_bg(app.clone(), account.clone(), run).await?
+    } else {
+        with_imap(app.clone(), account.clone(), run).await?
+    };
+    if offset == 0 {
+        schedule_prefetch(&app, &account, &path, &page);
+    }
+    Ok(tag(&account, page))
+}
+
+/// Server search (also in the message text and in messages never downloaded),
+/// on the background connection: meanwhile the UI shows the local results.
+#[tauri::command]
+async fn search_messages(app: AppHandle, account: String, folder: String, query: String) -> Res<mail::MessagePage> {
+    let id = account.clone();
+    let page = blocking(move || {
+        let cache = mail_cache(&app);
+        imap(&app).with_lane(&account, mail::Lane::Background, |s| mail::search(s, &cache, &account, &folder, &query))
+    })
+    .await?;
+    Ok(tag(&id, page))
+}
+
+/// Instant search in the local cache (FTS5 index), without network.
+#[tauri::command]
+async fn search_local(app: AppHandle, account: String, folder: String, query: String) -> Res<mail::MessagePage> {
+    let id = account.clone();
+    let messages = blocking(move || Ok(mail_cache(&app).search(&account, &folder, &query, 100))).await?;
+    Ok(tag(&id, mail::MessagePage { total: messages.len() as u32, messages }))
+}
+
+/// Conversation from the cache (all synced folders), without network.
+#[tauri::command]
+async fn cached_thread(app: AppHandle, account: String, ids: Vec<String>) -> Res<Vec<mail::MessageSummary>> {
+    let id = account.clone();
+    let list = blocking(move || Ok(mail_cache(&app).thread(&account, &ids))).await?;
+    Ok(tag(&id, mail::MessagePage { total: 0, messages: list }).messages)
+}
+
+// ---------- AI triage ----------
+
+const TRIAGE_CATEGORIES: [&str; 7] = ["importante", "azione", "personale", "lavoro", "notifica", "newsletter", "promozione"];
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TriageKey {
+    account: String,
+    message_id: String,
+}
+
+/// Saved triage of the given messages (those in the list).
+#[tauri::command]
+async fn triage_get(app: AppHandle, keys: Vec<TriageKey>) -> Res<Vec<cache::TriageEntry>> {
+    if keys.len() > 5000 {
+        return Err("troppe voci".into());
+    }
+    let keys: Vec<(String, String)> = keys.into_iter().map(|k| (k.account, k.message_id)).collect();
+    blocking(move || Ok(mail_cache(&app).triage(&keys))).await
+}
+
+#[tauri::command]
+async fn triage_put(app: AppHandle, entries: Vec<cache::TriageEntry>) -> Res<()> {
+    if entries.len() > 5000 {
+        return Err("troppe voci".into());
+    }
+    let entries: Vec<cache::TriageEntry> = entries
+        .into_iter()
+        .filter(|e| TRIAGE_CATEGORIES.contains(&e.cat.as_str()) && !e.message_id.is_empty() && e.message_id.len() <= 998)
+        .map(|e| cache::TriageEntry { why: e.why.chars().take(200).collect(), ..e })
+        .collect();
+    blocking(move || {
+        mail_cache(&app).put_triage(&entries);
+        Ok(())
+    })
+    .await
+}
+
+/// Last opened messages, already parsed (with inline images): going back and
+/// forth with j/k does not redo the MIME parsing. Cap on count and bytes.
+#[derive(Default)]
+struct OpenMessages(std::sync::Mutex<std::collections::VecDeque<(MsgKey, std::sync::Arc<Parsed>)>>);
+
+type MsgKey = (String, String, u32);
+
+struct Parsed {
+    msg: mail::FullMessage,
+    inline: Vec<mail::InlineData>,
+    bytes: usize,
+}
+
+const OPEN_MAX: usize = 8;
+const OPEN_MAX_BYTES: usize = 24 << 20;
+
+impl OpenMessages {
+    fn get(&self, key: &MsgKey) -> Option<std::sync::Arc<Parsed>> {
+        let mut q = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let i = q.iter().position(|(k, _)| k == key)?;
+        let item = q.remove(i)?;
+        let v = item.1.clone();
+        q.push_front(item);
+        Some(v)
+    }
+
+    fn put(&self, key: MsgKey, p: Parsed) -> std::sync::Arc<Parsed> {
+        let p = std::sync::Arc::new(p);
+        let mut q = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        q.retain(|(k, _)| k != &key);
+        q.push_front((key, p.clone()));
+        while q.len() > OPEN_MAX || (q.len() > 1 && q.iter().map(|(_, v)| v.bytes).sum::<usize>() > OPEN_MAX_BYTES) {
+            q.pop_back();
+        }
+        p
+    }
+
+    fn forget(&self, account: &str, folder: &str, uid: u32) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).retain(|(k, _)| !(k.0 == account && k.1 == folder && k.2 == uid));
+    }
+}
+
+/// Parsed message: from memory, from the disk cache or from the server (and
+/// then into the cache). Also returns whether it was already read.
+fn open_message(app: &AppHandle, account: &str, folder: &str, uid: u32) -> Res<(std::sync::Arc<Parsed>, bool)> {
+    let key: MsgKey = (account.to_string(), folder.to_string(), uid);
+    let cache = mail_cache(app);
+    if let Some(p) = app.state::<OpenMessages>().get(&key) {
+        let seen = cache.summary(account, folder, uid).is_some_and(|s| s.seen);
+        return Ok((p, seen));
+    }
+    let (raw, seen, flagged, draft) = match cache.body_with_flags(account, folder, uid) {
+        Some(hit) => hit,
+        None => {
+            let seen = cache.summary(account, folder, uid).is_some_and(|s| s.seen);
+            let (raw, flagged, draft) = imap(app).with(account, |s| mail::download(s, folder, uid))?;
+            cache.put_body(account, folder, uid, &raw);
+            (raw, seen, flagged, draft)
+        }
+    };
+    let (msg, inline) = mail::parse_full_with_inline(&raw, folder, uid, flagged, draft)?;
+    let bytes = raw.len() / 2 + msg.text.len() + msg.html.as_ref().map_or(0, String::len) + inline.iter().map(|i| i.bytes.len()).sum::<usize>();
+    Ok((app.state::<OpenMessages>().put(key, Parsed { msg, inline, bytes }), seen))
+}
+
+#[tauri::command]
+async fn get_message(app: AppHandle, account: String, folder: String, uid: u32) -> Res<mail::FullMessage> {
+    let (acc, path, app2) = (account.clone(), folder.clone(), app.clone());
+    let (mut m, seen) = blocking(move || {
+        let (p, seen) = open_message(&app2, &acc, &path, uid)?;
+        let mut m = p.msg.clone();
+        // flags may have changed after the previous open
+        if let Some(s) = mail_cache(&app2).summary(&acc, &path, uid) {
+            m.flagged = s.flagged;
+        }
+        Ok((m, seen))
+    })
+    .await?;
+    m.account = account.clone();
+    if !seen {
+        // mark as read without making the open wait
+        let app3 = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            if imap(&app3).with_lane(&account, mail::Lane::Background, |s| mail::set_flag(s, &folder, uid, "seen", true)).is_ok() {
+                mail_cache(&app3).set_flag(&account, &folder, uid, "seen", true);
+            }
+        });
+    }
+    Ok(m)
+}
+
+/// Bytes of an inline image (`cid:`), as an ArrayBuffer: no Base64 in the JSON
+/// nor `atob()` in the webview. Only the parts listed by `get_message` (same
+/// caps on count and size, AUD-002).
+#[tauri::command]
+async fn inline_part(app: AppHandle, account: String, folder: String, uid: u32, cid: String) -> Res<tauri::ipc::Response> {
+    blocking(move || {
+        let (p, _) = open_message(&app, &account, &folder, uid)?;
+        let part = p.inline.iter().find(|i| i.cid == cid).ok_or_else(|| tr!("Image not found"))?;
+        Ok(tauri::ipc::Response::new(part.bytes.clone()))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn thread_messages(
+    app: AppHandle,
+    account: String,
+    folder: String,
+    uid: Option<u32>,
+    ids: Vec<String>,
+) -> Res<Vec<mail::MessageSummary>> {
+    let id = account.clone();
+    let mut list = blocking(move || {
+        let roles = roles(&app, &account);
+        let cache = mail_cache(&app);
+        imap(&app).with_lane(&account, mail::Lane::Background, |s| {
+            let ctx = mail::ThreadCtx { roles: &roles, cache: &cache, account: &account };
+            mail::thread(s, &ctx, &folder, uid, &ids)
+        })
+    })
+    .await?;
+    for m in list.iter_mut() {
+        m.account = id.clone();
+    }
+    Ok(list)
+}
+
+#[tauri::command]
+async fn set_flag(app: AppHandle, account: String, folder: String, uid: u32, flag: String, on: bool) -> Res<()> {
+    blocking(move || {
+        imap(&app).with(&account, |s| mail::set_flag(s, &folder, uid, &flag, on))?;
+        mail_cache(&app).set_flag(&account, &folder, uid, &flag, on);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn move_message(app: AppHandle, account: String, folder: String, uid: u32, target: String) -> Res<()> {
+    blocking(move || {
+        imap(&app).with(&account, |s| mail::move_message(s, &folder, uid, &target))?;
+        mail_cache(&app).remove(&account, &folder, uid);
+        app.state::<OpenMessages>().forget(&account, &folder, uid);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn delete_message(app: AppHandle, account: String, folder: String, uid: u32) -> Res<()> {
+    blocking(move || {
+        imap(&app).with(&account, |s| mail::delete_uid(s, &folder, uid))?;
+        mail_cache(&app).remove(&account, &folder, uid);
+        app.state::<OpenMessages>().forget(&account, &folder, uid);
+        Ok(())
+    })
+    .await
+}
+
+/// Saves the attachment in ~/Downloads and shows it in the file manager.
+#[tauri::command]
+async fn save_attachment(app: AppHandle, account: String, folder: String, uid: u32, index: u32) -> Res<String> {
+    blocking(move || {
+        let raw = raw_message(&app, &account, &folder, uid)?;
+        let path = mail::save_attachment(&raw, index)?;
+        let _ = desktop::reveal(&path);
+        Ok(path.to_string_lossy().into_owned())
+    })
+    .await
+}
+
+/// Whole message: from the cache (0 bytes of network) or from the server, saving it.
+fn raw_message(app: &AppHandle, account: &str, folder: &str, uid: u32) -> Res<Vec<u8>> {
+    let cache = mail_cache(app);
+    if let Some(raw) = cache.body(account, folder, uid) {
+        return Ok(raw);
+    }
+    let (raw, _, _) = imap(app).with(account, |s| mail::download(s, folder, uid))?;
+    cache.put_body(account, folder, uid, &raw);
+    Ok(raw)
+}
+
+#[tauri::command]
+fn open_link(url: String) -> Res<()> {
+    desktop::open_url(&url)
+}
+
+// ---------- outgoing attachments ----------
+
+#[tauri::command]
+async fn pick_attachments(app: AppHandle) -> Res<Vec<AttachmentRef>> {
+    let app2 = app.clone();
+    let files = tokio::task::spawn_blocking(move || app2.dialog().file().set_title("Allega file").blocking_pick_files())
+        .await
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let paths = files.into_iter().filter_map(|f| f.into_path().ok());
+    Ok(app.state::<AttachState>().add_files(paths))
+}
+
+/// Registers the attachments of an existing message (forward, reopened draft).
+#[tauri::command]
+async fn message_attachments(app: AppHandle, account: String, folder: String, uid: u32) -> Res<Vec<AttachmentRef>> {
+    blocking(move || {
+        let parts = mail::attachment_parts(&raw_message(&app, &account, &folder, uid)?)?;
+        let st = app.state::<AttachState>();
+        Ok(parts.into_iter().map(|(name, mime, data)| st.add_bytes(&name, &mime, data)).collect())
+    })
+    .await
+}
+
+#[tauri::command]
+fn remove_attachment(state: State<'_, AttachState>, token: String) {
+    state.remove(&token);
+}
+
+// ---------- sending and drafts ----------
+
+#[tauri::command]
+async fn send_message(app: AppHandle, message: smtp::Outgoing) -> Res<()> {
+    blocking(move || {
+        let account = config::load().account(&message.account)?.clone();
+        let files = app.state::<AttachState>().resolve(&message.attachments)?;
+        let id = smtp::new_message_id(&account);
+        let email = smtp::build(&account, &message, files, &id, false)?;
+        // the RFC 5322 copy is needed only if we have to put it in "Sent" ourselves
+        let keep_raw = !smtp::server_saves_sent(&account);
+        let raw = smtp::send(&account, &mail::creds_for(&account)?, &email, keep_raw)?;
+        drop(email);
+        // from here on the message has left: the errors below do not undo it
+        let st = app.state::<AttachState>();
+        message.attachments.iter().for_each(|t| st.remove(t));
+        let state = imap(&app);
+        if let Some(raw) = raw {
+            let known = roles(&app, &account.id);
+            let _ = state.with_lane(&account.id, mail::Lane::Background, |s| mail::append_sent(s, &raw, &known));
+        }
+        if let (Some(uid), Some(folder)) = (message.draft_uid, message.draft_folder.as_deref()) {
+            let _ = state.with(&account.id, |s| mail::delete_uid(s, folder, uid));
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DraftSaved {
+    folder: String,
+    uid: Option<u32>,
+}
+
+#[tauri::command]
+async fn save_draft(app: AppHandle, message: smtp::Outgoing) -> Res<DraftSaved> {
+    blocking(move || {
+        let account = config::load().account(&message.account)?.clone();
+        let files = app.state::<AttachState>().resolve(&message.attachments)?;
+        let id = smtp::new_message_id(&account);
+        let raw = smtp::build(&account, &message, files, &id, true)?.formatted();
+        let known = roles(&app, &account.id);
+        // background connection: autosave (even with heavy attachments) does
+        // not block clicks
+        let (folder, uid) =
+            imap(&app).with_lane(&account.id, mail::Lane::Background, |s| mail::save_draft(s, &raw, &id, message.draft_uid, &known))?;
+        Ok(DraftSaved { folder, uid })
+    })
+    .await
+}
+
+// ---------- AI ----------
+
+#[tauri::command]
+async fn ai_run(
+    app: AppHandle,
+    state: State<'_, ai::AiState>,
+    id: String,
+    provider_id: Option<String>,
+    prompt: String,
+) -> Res<()> {
+    let cfg = config::load();
+    let wanted = provider_id.or(cfg.default_provider.clone());
+    let provider = cfg
+        .providers
+        .iter()
+        .find(|p| Some(&p.id) == wanted.as_ref())
+        .or(cfg.providers.first())
+        .ok_or_else(|| tr!("No AI provider configured"))?;
+    let prompt = if cfg.ai_style.trim().is_empty() {
+        prompt
+    } else {
+        format!("{prompt}\n\nUser's style preferences: {}", cfg.ai_style.trim())
+    };
+    state.run(app.clone(), id, provider.clone(), prompt, false).await;
+    Ok(())
+}
+
+/// Known AI CLIs and which are installed.
+#[tauri::command]
+async fn ai_presets() -> Vec<ai::PresetInfo> {
+    tauri::async_runtime::spawn_blocking(ai::presets).await.unwrap_or_default()
+}
+
+/// Interactive test of an already saved provider: shows stderr and lets the
+/// user answer the CLI (e.g. the sign-in code), always with the same
+/// isolation as real requests.
+#[tauri::command]
+async fn ai_test(app: AppHandle, state: State<'_, ai::AiState>, id: String, provider_id: String) -> Res<()> {
+    let provider = config::load()
+        .providers
+        .into_iter()
+        .find(|p| p.id == provider_id)
+        .ok_or_else(|| tr!("Save the provider before testing it"))?;
+    state.run(app, id, provider, "Reply with the word OK only".into(), true).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn ai_input(state: State<'_, ai::AiState>, id: String, text: String) -> Res<()> {
+    state.input(&id, &text).await
+}
+
+#[tauri::command]
+fn ai_cancel(state: State<'_, ai::AiState>, id: String) {
+    state.cancel(&id);
+}
+
+/// Navigations allowed in the webview: only the app itself (AUD-004).
+fn is_app_url(url: &Url) -> bool {
+    match url.scheme() {
+        "tauri" | "about" => true,
+        "http" | "https" => {
+            let host = url.host_str().unwrap_or("");
+            host == "tauri.localhost"
+                || (cfg!(debug_assertions) && (host == "localhost" || host == "127.0.0.1"))
+        }
+        _ => false,
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let win_cfg = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|w| w.label == "main")
+                .cloned()
+                .ok_or_else(|| tr!("Main window configuration missing"))?;
+            let events = handle.clone();
+            tauri::WebviewWindowBuilder::from_config(&handle, &win_cfg)?
+                // the UI uses the same language as the backend (from LANG/LC_*), even
+                // when WebKit falls back to English because the locale is not installed
+                .initialization_script(format!("window.__YATA_LANG__ = {:?};", i18n::lang()))
+                // email links (target=_blank in the sandboxed iframe) arrive here:
+                // no new window, the URL goes to the UI, which asks for confirmation
+                .on_new_window(move |url, _features| {
+                    if matches!(url.scheme(), "http" | "https" | "mailto") {
+                        let _ = events.emit("mail://open-link", url.as_str());
+                    }
+                    NewWindowResponse::Deny
+                })
+                .on_navigation(is_app_url)
+                .build()?;
+            handle.state::<idle::Watchers>().sync(&handle);
+            // bubblewrap check outside the path of the first get_config
+            std::thread::spawn(sandbox::available);
+            // closes IMAP sessions idle for more than 5 minutes (one check a minute)
+            let reaper = handle.clone();
+            std::thread::Builder::new()
+                .name("imap-reaper".into())
+                .spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                    imap(&reaper).close_idle(mail::IDLE_CLOSE_AFTER);
+                })
+                .ok();
+            // accounts never synced: open the click connection immediately, in
+            // parallel (the first list comes from there). With a full cache the
+            // list is shown from disk and the connection opens only if needed.
+            for a in config::load().accounts {
+                if mail_cache(&handle).folders(&a.id).is_some() {
+                    continue;
+                }
+                let warm = handle.clone();
+                std::thread::spawn(move || {
+                    let _ = imap(&warm).with(&a.id, |_| Ok(()));
+                });
+            }
+            Ok(())
+        })
+        // files dropped on the window: registered here, the UI gets only tokens
+        .on_window_event(|window, event| {
+            if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event {
+                let refs = window.state::<AttachState>().add_files(paths.clone());
+                if !refs.is_empty() {
+                    let _ = window.emit("composer://files", refs);
+                }
+            }
+        })
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(update::Pending::default())
+        .manage(mail::ImapState::default())
+        .manage(cache::Cache::open_default())
+        .manage(Prefetching::default())
+        .manage(OpenMessages::default())
+        .manage(ai::AiState::default())
+        .manage(AttachState::default())
+        .manage(idle::Watchers::default())
+        .invoke_handler(tauri::generate_handler![
+            bootstrap,
+            get_config,
+            search_local,
+            cached_thread,
+            triage_get,
+            triage_put,
+            cached_folders,
+            cached_messages,
+            folder_unread,
+            inline_part,
+            test_account,
+            save_account,
+            delete_account,
+            oauth_connect,
+            oauth_cancel,
+            save_preferences,
+            save_ai_settings,
+            list_folders,
+            ensure_archive,
+            calendar_list,
+            calendar_events,
+            calendar_create,
+            calendar_update,
+            calendar_delete,
+            list_messages,
+            search_messages,
+            get_message,
+            thread_messages,
+            set_flag,
+            move_message,
+            delete_message,
+            save_attachment,
+            open_link,
+            pick_attachments,
+            message_attachments,
+            remove_attachment,
+            send_message,
+            save_draft,
+            oauth_import_google,
+            oauth_set_microsoft,
+            ai_run,
+            ai_presets,
+            ai_test,
+            ai_input,
+            ai_cancel,
+            update::update_check,
+            update::update_install,
+            update::diagnostics,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while starting Yatagarasu");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(cmd: &str, sandbox: bool, allow: &[&str]) -> AiProvider {
+        AiProvider { id: "x".into(), name: "x".into(), command: cmd.into(), sandbox, allow: allow.iter().map(|s| s.to_string()).collect() }
+    }
+
+    #[test]
+    fn saved_secret_is_bound_to_its_servers() {
+        let a = Account { imap_host: "imap.esempio.it".into(), smtp_host: "smtp.esempio.it".into(), username: "u".into(), imap_port: 993, smtp_port: 465, ..Default::default() };
+        assert!(same_endpoint(&a, &Account { imap_host: "IMAP.esempio.it.".into(), ..a.clone() }));
+        assert!(!same_endpoint(&a, &Account { imap_host: "evil.test".into(), ..a.clone() }));
+        assert!(!same_endpoint(&a, &Account { smtp_port: 25, ..a.clone() }));
+        assert!(!same_endpoint(&a, &Account { username: "altro".into(), ..a.clone() }));
+        let o = |t: &str| Some(config::OAuthSettings { token_url: t.into(), client_id: "c".into(), ..Default::default() });
+        let g = Account { auth: AuthKind::Oauth2, oauth: o("https://oauth2.googleapis.com/token"), ..a.clone() };
+        assert!(!same_endpoint(&g, &Account { oauth: o("https://evil.test/token"), ..g.clone() }));
+    }
+
+    #[test]
+    fn loosening_isolation_needs_approval() {
+        let old = vec![p("ollama run x", true, &[])];
+        assert!(ai_changes_needing_approval(&old, &old).is_empty());
+        assert_eq!(ai_changes_needing_approval(&old, &[p("ollama run x", false, &[])]).len(), 1);
+        assert_eq!(ai_changes_needing_approval(&old, &[p("ollama run x", true, &["~/Documents"])]).len(), 1);
+        assert_eq!(ai_changes_needing_approval(&old, &[p("codex exec", true, &[])]).len(), 1);
+        // narrowing does not require confirmation
+        let loose = vec![p("ollama run x", false, &["~/a"])];
+        assert!(ai_changes_needing_approval(&loose, &[p("ollama run x", true, &[])]).is_empty());
+    }
+}

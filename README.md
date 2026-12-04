@@ -1,0 +1,256 @@
+# Yatagarasu 🐦‍⬛
+
+A desktop mail and calendar client for Linux, with an AI assistant that works with **any command-line
+AI**: Claude Code, Codex, Antigravity, Gemini, Ollama, llm, aichat, OpenCode… local or remote.
+
+Stack: **Tauri 2** (Rust) + **Svelte 5** (Vite, no SvelteKit: a single screen). Native system title bar.
+The interface is in English and Italian, chosen from the system language.
+
+## Install
+
+Download the latest version from [**Releases**](https://github.com/TeddyI3/yatagarasu/releases/latest). It needs
+64-bit Linux (x86_64): Ubuntu 22.04, Debian 12, Fedora 38, Mint 21 or newer.
+
+| Distribution | File | How to install it |
+|---|---|---|
+| Ubuntu, Debian, Linux Mint, Pop!_OS, elementary | `.deb` | double click, or `sudo apt install ./Yatagarasu_*_amd64.deb` |
+| Fedora, openSUSE, RHEL | `.rpm` | `sudo dnf install ./Yatagarasu-*.x86_64.rpm` |
+| Any other (Arch, Manjaro…) | `.AppImage` | `chmod +x Yatagarasu_*.AppImage`, then double click |
+
+On Ubuntu the AppImage needs FUSE 2: `sudo apt install libfuse2` (`libfuse2t64` on Ubuntu 24.04 and later).
+
+Yatagarasu checks for a new version by itself, at startup and every 6 hours: a notice appears in the bottom right
+corner, press **Update and restart**. With `.deb` and `.rpm` the system asks for the administrator password. Every
+update is signed and is installed only if the signature is valid.
+
+### Connecting your mail
+
+At the first launch, type your email address.
+
+- **Gmail**: you need an *app password*. Turn on
+  [2-Step Verification](https://myaccount.google.com/signinoptions/twosv), open
+  [App passwords](https://myaccount.google.com/apppasswords), type "Yatagarasu", press *Create* and paste the
+  16-letter password. It works for both mail and calendar.
+- **iCloud**: you need an *app-specific password*: [account.apple.com](https://account.apple.com) → *Sign-In and
+  Security* → *App-Specific Passwords*.
+- **Other providers** (Fastmail, corporate servers, most national providers): usually your password and the
+  IMAP/SMTP servers given by the provider (*Manual settings*).
+- **Outlook, Hotmail, Live**: Microsoft accepts only registered apps (OAuth2); see
+  [Google and Microsoft sign-in](#google-and-microsoft-sign-in-oauth2).
+
+Passwords stay in the system keyring (GNOME Keyring or KWallet). Without a keyring they go to the configuration
+file, readable only by your user.
+
+### Reporting a problem
+
+*Settings* → *General* → **Show diagnostics**, then **Copy** and paste the text into a message or an issue. It
+contains version, system, account servers and recent errors; it contains no email addresses, passwords or message
+content.
+
+## Features
+
+- **Several accounts** and a **unified mailbox** ("All Inboxes"), with the sender chosen in the composer
+- IMAP/SMTP accounts (SSL/TLS or STARTTLS; STARTTLS is mandatory, never a fallback to clear text)
+- Sign-in with a **password** or **OAuth2** (XOAUTH2: Gmail/Workspace, Microsoft 365/Outlook or a custom provider)
+- Presets for Gmail, Outlook, iCloud, Fastmail
+- Passwords and refresh tokens in the system keyring (Secret Service / KWallet / Keychain); without one, in the
+  configuration file with 600 permissions
+- **Real-time mail** with IMAP IDLE and **system notifications** (sender and subject)
+- **Local cache** (SQLite) like Apple Mail: folders, lists and messages already seen open immediately, offline too;
+  the server is synced in the background downloading only new messages and changed flags, and recent messages (up
+  to 4 MB) are prefetched. With CONDSTORE (Gmail, Dovecot…) an unchanged folder costs a single command, and if only
+  flags changed only those arrive. Compressed bodies, the least used dropped above 1 GB, reads on a connection
+  separate from writes. At startup configuration, folders and first page arrive in a single call. File in
+  `~/.cache/yatagarasu/mail.db` (600 permissions, `secure_delete`), which also holds the AI triage; removing an
+  account deletes its cache and triage
+- **Frugal networking**: separate connections for clicks, background work and prefetch, closed after 5 minutes of
+  inactivity; folders and unread counts with a single command (LIST-STATUS) where the server supports it; the
+  selected folder is remembered (consecutive flags and moves without a new SELECT); only the headers needed; Gmail
+  conversations with `X-GM-THRID`; attachments and inline images taken from the message already downloaded
+- Folders with automatic roles (Inbox, Sent, Drafts, Trash, Archive, Junk), unread counts; iPhone/Mac Notes
+  folders hidden
+- **Calendar** (Google and iCloud over CalDAV, other providers through `/.well-known/caldav`): day, week and month
+  views; create, edit and delete events, recurring ones included (RRULE computed in the event's time zone).
+  Event details: **Join** button for Meet, Zoom, Teams and other video calls, clickable links, location on the
+  map, organizer and guests with their answers, relative time ("in 25 min", "in progress")
+- Message list with preview and infinite scroll, **virtualized** (smooth with thousands of messages)
+- **Instant search** in the local cache (subject, sender, recipients, preview; accent-insensitive), completed by
+  the server's results, which also search the text and messages never downloaded
+- HTML reading in an isolated iframe (no scripts, DOM pre-cleaning), **remote content blocked** until you load
+  it, inline `cid:` images served as `blob:`
+- Links in emails and events open a confirmation sheet with the **real domain**, and warn if the link text shows
+  another site, if the domain is punycode, an IP or clear text (http)
+- Sender's real address always visible, warning if the display name contains another address
+- Attachments saved in `~/Downloads` with neutralized names (no RTLO or control characters)
+- Reply, Reply All, Forward (correct `In-Reply-To`/`References` and original attachments), flag, archive (Gmail
+  included), delete, spam, move to any folder
+- **Context menu** on right click, as in Apple Mail
+- **Outgoing attachments** from the 📎 button or by dropping files on the window (max 25 MB)
+- **Drafts on the server** (Drafts folder): autosave every 45 s, `Ctrl+S`, reopening with "Edit draft"
+- **Conversations**: the open message shows the other messages of the same thread (Sent included), immediately
+  from the cache; the server is queried only for messages that reply to something
+- **Signature** per account
+- Copy in "Sent" for servers that do not do it themselves
+- AI assistant with streaming output:
+  - **Summarize**, **Draft reply**, **What do I need to do?**, free questions about the email
+  - In the composer: **Write with AI** from an instruction, **Rewrite** (improve, fix, shorter, formal,
+    friendlier, in English), undo
+  - **Sort with AI**: classifies the list (Important, To do, Personal, Work, Notifications, Newsletters,
+    Promotions) with quick filters
+  - Personal style added to every request
+- **Automatic signed updates** and a diagnostics report for bug reports
+- Light/dark theme following the system, native title bar (with folder and unread count in the title)
+
+## Shortcuts
+
+| Key | Action |
+|---|---|
+| `Ctrl+N` | New message (new event in the calendar) |
+| `Ctrl+R` / `Ctrl+Shift+R` | Reply / Reply All |
+| `Ctrl+Shift+F` | Forward |
+| `Ctrl+J` | Open/close the assistant |
+| `Ctrl+F` | Search |
+| `Ctrl+,` | Settings |
+| `Ctrl+1` / `Ctrl+2` | Mail / Calendar |
+| `↑ ↓` or `j k` | Previous/next message |
+| `Del` · `e` · `u` · `l` | Trash · Archive · Read/unread · Flag |
+| `Ctrl+Enter` / `Ctrl+S` | Send / Save draft (in the composer) |
+| `t` · `d` · `w` · `m` · `← →` | Today · Day · Week · Month · Previous/next (in the calendar) |
+
+## Connecting an AI
+
+Settings → **Intelligence**. Yatagarasu recognizes the CLIs already installed and offers them with one click
+("Found on this computer"); at the first launch it configures the one it finds. You can keep more than one and
+choose which to use from the assistant panel each time. A provider is just a command line:
+
+- by default the prompt is written to **stdin** and the answer read from **stdout**;
+- `{prompt_file}` is replaced with the path of a private file (`0600`) that contains the prompt;
+- `{prompt}` passes the prompt as an argument (not recommended: visible in `/proc`, max 100 KB).
+
+The command never goes through a shell (no injection) and runs in a **new private directory for every run**
+(`0700`, deleted at the end). Every new command must be approved in a **system window**.
+
+**Isolation (Linux, bubblewrap):** by default every CLI sees only the system read-only, its own installation, its
+own configuration (e.g. `~/.claude`, `~/.codex`) and the working folder. It does not see the rest of the home
+folder, the keyring, D-Bus, the SSH agent or the environment variables, except those of AI providers such as
+`ANTHROPIC_API_KEY`. The CLI's hooks, MCP servers and plugins stay read-only. You can allow extra folders for each
+provider; turning isolation off or widening it requires confirmation. It needs the `bubblewrap` package.
+
+| Provider | Command | Type |
+|---|---|---|
+| Claude Code | `claude -p --tools "" --strict-mcp-config --disable-slash-commands --no-session-persistence` | text only |
+| Ollama | `ollama run llama3.2` | text only |
+| llm | `llm -m gpt-4o` | text only |
+| aichat | `aichat` | text only |
+| Codex | `codex exec --ephemeral --skip-git-repo-check --sandbox read-only --color never -` | agentic |
+| Antigravity | `agy --disable-slash-commands -p {prompt}` | agentic |
+| Gemini CLI | `gemini` | agentic |
+| OpenCode | `opencode run {prompt_file}` | agentic |
+| Your script | `python3 /path/my_agent.py` | to check |
+
+**Signing in to CLIs inside the sandbox.** Claude Code and Codex store the sign-in in a file (`~/.claude`,
+`~/.codex`): if you already signed in from the terminal they work right away. Antigravity uses the system keyring
+instead, which is not reachable from the sandbox (the mail passwords are there too): press **Test**, open the
+sign-in link that appears, complete the sign-in in the browser and paste the code in the field below (within 60
+seconds). The token is saved to a file in `~/.gemini` / `~/.config/antigravity` and is valid only for isolated
+use. Alternatively set `GEMINI_API_KEY`. The interactive test uses a virtual terminal (util-linux `script`) inside
+the sandbox.
+
+The AI answers in the language of the interface, or in the language of the email when replying.
+
+> **Security:** the text of emails is untrusted input (prompt injection). Prefer **text-only** providers.
+> **Agentic** ones can use tools: with isolation they cannot reach your files, but they see their own
+> configuration and the network. Yatagarasu flags agentic providers and blocks with a confirmation the drafts that
+> contain private keys or tokens.
+
+## Google and Microsoft sign-in (OAuth2)
+
+As in other clients: type the address, press **Sign in with Google** (or **with Microsoft**), authorize in the
+browser and you are done, without a password and without server fields. PKCE sign-in with a redirect to
+`127.0.0.1`; Yatagarasu never sees your password, the refresh token goes to the keyring.
+
+Every mail client must be registered with Google and Microsoft. Yatagarasu ships nobody else's credentials: you
+register them **once**, for free, and they work for all your accounts. The step-by-step guide appears in
+Settings → Account when you type a Gmail or Outlook address. For Gmail the simplest way is an app password
+(above): the Google Cloud registration is under "Sign in with Google (advanced setup)".
+
+- **Google** (about 10 minutes):
+  1. [Google Cloud](https://console.cloud.google.com/projectcreate): create a project, for example "Yatagarasu".
+  2. [Google Auth Platform](https://console.cloud.google.com/auth/overview) → *Get started*: app name, your
+     email, audience **External**.
+  3. *Audience* → **Publish app** (status "In production"): in testing mode Google expires the sign-in every 7
+     days. For personal use Google's verification is not needed: the sign-in shows "unverified app" → *Advanced* →
+     *Go to Yatagarasu*.
+  4. [Clients](https://console.cloud.google.com/auth/clients) → *Create client* → **Desktop app** → *Download
+     JSON*.
+  5. In Yatagarasu: **Import Google credentials…** and choose the file. It is saved in
+     `~/.config/yatagarasu/oauth-clients.json` (600 permissions).
+- **Microsoft**: [Entra](https://entra.microsoft.com) → *App registrations* → *New registration*, account types
+  "any organizational directory and personal Microsoft accounts", redirect **Public client/native**
+  `http://localhost`. Paste the **Application (client) ID** in Yatagarasu.
+
+Whoever builds Yatagarasu can also embed the credentials in the binary with the build-time variables
+`YATA_GOOGLE_CLIENT_ID`, `YATA_GOOGLE_CLIENT_SECRET` and `YATA_MICROSOFT_CLIENT_ID`. A different Client ID per
+account (*Manual settings*) remains possible.
+
+## Development
+
+```bash
+npm install
+npm run tauri dev      # run in development
+npm run check          # Svelte/TS type check
+cd src-tauri && cargo test
+```
+
+Linux system dependencies: `webkit2gtk-4.1`, `libsoup3`, `openssl`, `dbus`; `bubblewrap` recommended.
+
+In Wayland sessions Yatagarasu sets `WEBKIT_DISABLE_DMABUF_RENDERER=1`: with WebKitGTK's DMA-BUF renderer (seen
+on KDE Plasma) the window stopped repainting until it was resized. X11 keeps the GPU renderer. To choose yourself,
+start the app with the variable set (`0` = DMA-BUF on Wayland too).
+
+### Translations
+
+Strings are written in English in the code: `t("…")` in TypeScript/Svelte, `tr!("…")` and `i18n::t("…")` in Rust,
+with positional placeholders `{0}`, `{1}`. Translations are catalogs keyed by the English text in
+`src/lib/i18n/<lang>.json`, shared by the interface and the backend; the language comes from `LC_ALL`,
+`LC_MESSAGES` or `LANG`. A test (`cargo test i18n`) fails if a string used in the code has no Italian translation
+or if a translation loses a placeholder.
+
+### Packages and updates
+
+```bash
+scripts/build-linux.sh      # signed AppImage, .deb, .rpm in dist/<version>/ (Docker, Ubuntu 22.04)
+scripts/publish-release.sh  # GitHub release of this repository with latest.json
+```
+
+Before a release: version in `package.json`, `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`, notes in
+`packaging/release-notes/<version>.md` (the first paragraph appears in the app's update notice), commit. Packages
+are built from the commit, not from modified files.
+
+The app installed from a package checks `latest.json` at startup and every 6 hours, and installs only packages
+signed with the key `~/.tauri/yatagarasu-updater.key` (the public key is in `tauri.conf.json`). **Keep a backup
+of it:** without that key installed copies no longer accept updates.
+
+### Security
+
+SAST + DAST + IAST audits with re-tests of the fixes: [`security/`](security/).
+
+### End-to-end tests
+
+`src-tauri/src/e2e_test.rs` tests SMTP sending with attachments, drafts, conversations, XOAUTH2, IDLE and every
+IMAP operation against real servers (Dovecot on `localhost:4993`/`4143` with an OAuth2 passdb via introspection,
+GreenMail for SMTP on `localhost:3465`):
+
+```bash
+YATA_E2E=1 SSL_CERT_FILE=ca.pem cargo test e2e -- --ignored --nocapture
+```
+
+The configuration lives in `~/.config/yatagarasu/config.json` (`XDG_CONFIG_HOME` is honored).
+
+## Roadmap
+
+- Outlook calendar (Microsoft Graph: Outlook does not offer CalDAV)
+- HTML composer (formatting, inline images)
+- Isolation of AI CLIs on macOS too (`sandbox-exec`)
+- Windows and macOS packages (code signing and notarization)
+- Rules and persistent server-side sorting

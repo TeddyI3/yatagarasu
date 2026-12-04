@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b2457"/>
+      <stop offset="0.55" stop-color="#16142e"/>
+      <stop offset="1" stop-color="#0a0a14"/>
+    </linearGradient>
+    <radialGradient id="sun" cx="0.42" cy="0.35" r="0.75">
+      <stop offset="0" stop-color="#ffe7a3"/>
+      <stop offset="0.35" stop-color="#ffb347"/>
+      <stop offset="0.75" stop-color="#ff6a3d"/>
+      <stop offset="1" stop-color="#d9264d"/>
+    </radialGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0.5" stop-color="#ff8a3d" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#ff5a3d" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="crow" gradientUnits="userSpaceOnUse" x1="560" y1="180" x2="640" y2="660">
+      <stop offset="0" stop-color="#2a2740"/>
+      <stop offset="1" stop-color="#07060d"/>
+    </linearGradient>
+    <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e9e4f5"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity="0.16"/>
+      <stop offset="0.45" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#000" flood-opacity="0.45"/>
+    </filter>
+    <clipPath id="sq"><rect x="100" y="100" width="824" height="824" rx="186"/></clipPath>
+    <g id="crowShapes">
+      <!-- ala lontana -->
+      <path fill="url(#crow)" d="M598 452 C 600 372 626 290 668 222 Q 680 204 700 196 Q 698 222 690 246 Q 710 230 734 226 Q 724 256 708 280 Q 730 272 754 274 Q 736 304 712 326 Q 732 326 750 334 Q 712 372 664 410 C 640 428 620 444 604 462 Z"/>
+      <!-- corpo e coda -->
+      <path fill="url(#crow)" d="M716 352 C 676 340 626 362 588 400 C 548 440 500 486 440 520 C 400 542 352 556 300 566 L 236 606 L 300 598 L 256 640 L 320 616 L 300 660 L 372 610 C 450 604 540 580 610 530 C 662 492 700 450 724 412 Z"/>
+      <!-- testa -->
+      <ellipse cx="698" cy="400" rx="62" ry="48" fill="url(#crow)"/>
+      <circle cx="738" cy="372" r="58" fill="url(#crow)"/>
+      <!-- becco -->
+      <path fill="#0b0a12" d="M780 344 C 820 342 858 350 892 366 C 858 378 822 392 786 404 Z"/>
+      <!-- ala vicina, alzata: remiganti "a dita" -->
+      <path fill="url(#crow)" d="M622 470 C 590 392 534 304 468 238 Q 430 200 380 180 Q 362 176 352 184 Q 382 210 410 248 Q 372 236 336 242 Q 326 246 330 256 Q 372 270 404 300 Q 364 298 330 312 Q 324 318 332 324 Q 372 334 404 352 Q 372 360 348 378 Q 346 386 356 388 Q 400 398 440 412 Q 418 424 404 438 Q 470 466 540 482 C 572 490 600 492 618 490 Z"/>
+        </g>
+  </defs>
+
+  <g clip-path="url(#sq)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#bg)"/>
+    <circle cx="512" cy="455" r="360" fill="url(#glow)"/>
+    <circle cx="512" cy="455" r="265" fill="url(#sun)"/>
+    <!-- anelli del sole -->
+    <circle cx="512" cy="455" r="300" fill="none" stroke="#ffb347" stroke-opacity="0.18" stroke-width="3"/>
+    <circle cx="512" cy="455" r="335" fill="none" stroke="#ffb347" stroke-opacity="0.08" stroke-width="3"/>
+
+    <g filter="url(#shadow)">
+      <use href="#crowShapes" stroke="#ff9550" stroke-width="9" stroke-opacity="0.55" stroke-linejoin="round"/>
+      <use href="#crowShapes"/>
+      <!-- occhio -->
+      <circle cx="752" cy="360" r="11" fill="#ffd27a"/>
+      <circle cx="755" cy="357" r="4" fill="#fff4d6"/>
+    </g>
+
+    <!-- tre zampe che stringono la busta -->
+    <g stroke="#0b0a12" stroke-width="13" stroke-linecap="round" fill="none">
+      <path d="M560 546 L 552 606"/>
+      <path d="M604 528 L 604 598"/>
+      <path d="M648 502 L 656 588"/>
+    </g>
+    <!-- busta -->
+    <g filter="url(#shadow)" transform="translate(0 -34) rotate(-6 600 700)">
+      <rect x="486" y="630" width="236" height="156" rx="16" fill="url(#paper)"/>
+      <path d="M492 640 L 604 722 L 716 640" fill="none" stroke="#b9b0d6" stroke-width="10" stroke-linejoin="round" stroke-linecap="round"/>
+      <path d="M492 778 L 572 712 M 716 778 L 636 712" fill="none" stroke="#d6d0ea" stroke-width="8" stroke-linecap="round"/>
+    </g>
+    <!-- artigli sopra la busta -->
+    <g stroke="#0b0a12" stroke-width="11" stroke-linecap="round" fill="none" transform="translate(0 -34) rotate(-6 600 700)">
+      <path d="M540 640 l -12 16 M 548 642 l 0 18 M 556 640 l 12 16"/>
+      <path d="M594 636 l -12 16 M 602 638 l 0 18 M 610 636 l 12 16"/>
+      <path d="M648 632 l -12 16 M 656 634 l 0 18 M 664 632 l 12 16"/>
+    </g>
+
+    <rect x="100" y="100" width="824" height="824" fill="url(#shine)"/>
+  </g>
+  <rect x="100.5" y="100.5" width="823" height="823" rx="186" fill="none" stroke="#fff" stroke-opacity="0.14"/>
+</svg>

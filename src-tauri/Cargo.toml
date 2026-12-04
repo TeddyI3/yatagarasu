@@ -1,0 +1,61 @@
+[package]
+name = "yatagarasu"
+version = "0.3.1"
+description = "Yatagarasu — mail and calendar client with pluggable AI"
+authors = ["Yatagarasu"]
+edition = "2024"
+
+[lib]
+name = "yatagarasu_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["process", "io-util", "rt", "sync", "macros", "time"] }
+imap = { version = "3.0.0-alpha.15", default-features = false, features = ["native-tls"] }
+native-tls = "0.2"
+imap-proto = "0.16"
+mail-parser = "0.11"
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "native-tls", "hostname"] }
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
+shell-words = "1"
+base64 = "0.22"
+tauri-plugin-dialog = "2"
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
+sha2 = "0.10"
+getrandom = "0.3"
+url = "2"
+mime_guess = "2"
+rusqlite = { version = "0.43", features = ["bundled"] }
+socket2 = { version = "0.6", features = ["all"] }
+flate2 = "1"
+jiff = "1"
+quick-xml = "0.42"
+tauri-plugin-updater = "2.14.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus = "0.9"
+
+[profile.release]
+codegen-units = 1
+lto = true
+# optimized for size (binary -18%: 11.7 → 9.6 MB, less mapped memory); the
+# crates on hot paths stay at full speed
+opt-level = "s"
+panic = "abort"
+strip = true
+
+[profile.release.package.mail-parser]
+opt-level = 3
+[profile.release.package.imap-proto]
+opt-level = 3
+[profile.release.package.serde_json]
+opt-level = 3
+
+[dev-dependencies]
+regex-lite = "0.1.9"

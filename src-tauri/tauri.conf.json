@@ -1,0 +1,55 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Yatagarasu",
+  "version": "0.3.1",
+  "identifier": "com.yatagarasu.app",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../build"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Yatagarasu",
+        "width": 1320,
+        "height": 840,
+        "minWidth": 940,
+        "minHeight": 560,
+        "center": true,
+        "create": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' ipc: http://ipc.localhost; img-src 'self' data: blob: https: http:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; frame-src 'self' about:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; form-action 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "appimage",
+      "deb",
+      "rpm"
+    ],
+    "category": "Productivity",
+    "shortDescription": "Mail and calendar client with pluggable AI",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZCRTQ5MEY0QjFGRjIxQjUKUldTMUlmK3g5SkRrYTk3Nlg2MWEzY2xaSmw3RjJTbkFRTHNLOFJyMk9CSjlBOXQxQkFlQjVwUVUK",
+      "endpoints": [
+        "https://github.com/TeddyI3/yatagarasu/releases/latest/download/latest.json"
+      ]
+    }
+  }
+}
