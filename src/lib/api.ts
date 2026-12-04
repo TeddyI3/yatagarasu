@@ -156,6 +156,8 @@ export interface FullMessage {
   attachments: Attachment[];
   inline: InlinePart[];
   flagged: boolean;
+  /** the receiving provider authenticated the From domain (DMARC/DKIM) */
+  senderVerified: boolean;
 }
 
 /** Outgoing attachment: the file stays on the Rust side, here there is only a token. */

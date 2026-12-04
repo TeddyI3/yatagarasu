@@ -219,8 +219,9 @@ or if a translation loses a placeholder.
 ### Packages and updates
 
 ```bash
-scripts/build-linux.sh      # signed AppImage, .deb, .rpm in dist/<version>/ (Docker, Ubuntu 22.04)
-scripts/publish-release.sh  # GitHub release of this repository with latest.json
+scripts/build-linux.sh          # signed AppImage, .deb, .rpm in dist/<version>/ (Docker, Ubuntu 22.04)
+scripts/publish-release.sh      # GitHub release of this repository with latest.json
+scripts/protect-signing-key.sh  # sets or changes the password of the signing key
 ```
 
 Before a release: version in `package.json`, `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`, notes in
@@ -230,6 +231,10 @@ are built from the commit, not from modified files.
 The app installed from a package checks `latest.json` at startup and every 6 hours, and installs only packages
 signed with the key `~/.tauri/yatagarasu-updater.key` (the public key is in `tauri.conf.json`). **Keep a backup
 of it:** without that key installed copies no longer accept updates.
+
+The key never reaches the build: packages are built in a container without it, then signed in a second container
+with no network and no project code, and the signatures are checked against the public key before publishing.
+The build image pins Ubuntu by digest and checks Node, rustup and the Tauri CLI against known hashes.
 
 ### Security
 

@@ -767,7 +767,7 @@
         <div class="about senders">
           <div>
             <b>{t("Remote content")}</b>
-            <small>{t("Images and other remote content load automatically only for these senders. Add one with “Always from this sender” above a message.")}</small>
+            <small>{t("Images and other remote content load automatically only for these senders, when your mail provider confirms the message really comes from them. Add one with “Always from this sender” above a message.")}</small>
             {#if app.remoteSenders.length}
               <ul class="sender-list">
                 {#each app.remoteSenders as addr (addr)}

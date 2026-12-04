@@ -135,7 +135,7 @@
         {/if}
 
         <div class="body">
-          <MailBody html={m.html} text={m.text} inline={m.inline} source={{ account: m.account, folder: m.folder, uid: m.uid }} sender={m.from?.address ?? null} />
+          <MailBody html={m.html} text={m.text} inline={m.inline} source={{ account: m.account, folder: m.folder, uid: m.uid }} sender={m.from?.address ?? null} verified={m.senderVerified} />
         </div>
       </article>
       {/key}

@@ -296,6 +296,9 @@ pub struct FullMessage {
     pub attachments: Vec<Attachment>,
     pub inline: Vec<InlinePart>,
     pub flagged: bool,
+    /// The receiving provider authenticated the `From` domain (DMARC, or DKIM
+    /// aligned with it): only then is a trusted sender really that sender.
+    pub sender_verified: bool,
 }
 
 const MAX_INLINE_PARTS: usize = 64;
@@ -795,6 +798,128 @@ fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// Whether the receiving provider authenticated the sender (AUD-021). The
+/// provider adds its `Authentication-Results` on arrival, above every header
+/// the sender wrote, so only the topmost one is read: a forged one sits below
+/// it. iCloud writes one header per check (`dmarc.icloud.com`,
+/// `dkim-verifier.icloud.com`, …): there the first verdict of each check
+/// counts, and iCloud always reports DMARC, so a forged verdict comes too
+/// late. iCloud's Hide My Email rewrites `From` to an `@icloud.com` alias
+/// and keeps the original sender in `X-ICLOUD-HME` (`s=`): there iCloud's
+/// DMARC verdict for that original domain counts. A message with more than
+/// one `From` is never verified. Limit: with a
+/// provider that adds no `Authentication-Results`, a forged one is the topmost.
+fn sender_verified(msg: &mail_parser::Message, raw: &[u8], address: &str) -> bool {
+    let Some((_, domain)) = address.rsplit_once('@') else { return false };
+    if msg.headers().iter().filter(|h| h.name.as_str().eq_ignore_ascii_case("From")).count() != 1 {
+        return false;
+    }
+    let values: Vec<String> = msg
+        .headers()
+        .iter()
+        .filter(|h| h.name.as_str().eq_ignore_ascii_case("Authentication-Results"))
+        .filter_map(|h| raw.get(h.offset_start as usize..h.offset_end as usize))
+        .map(|v| String::from_utf8_lossy(v).into_owned())
+        .collect();
+    let hme = domain
+        .eq_ignore_ascii_case("icloud.com")
+        .then(|| msg.headers().iter().find(|h| h.name.as_str().eq_ignore_ascii_case("X-ICLOUD-HME")))
+        .flatten()
+        .and_then(|h| raw.get(h.offset_start as usize..h.offset_end as usize))
+        .and_then(|v| {
+            let v = String::from_utf8_lossy(v);
+            v.split(';')
+                .filter_map(|kv| kv.split_once('='))
+                .find(|(k, _)| k.trim() == "s")
+                .and_then(|(_, s)| s.trim().rsplit_once('@').map(|(_, d)| d.to_string()))
+        });
+    auth_results_pass(&values, domain, hme.as_deref())
+}
+
+/// One check of an `Authentication-Results`: method, result, properties.
+type AuthCheck = (String, String, Vec<(String, String)>);
+
+/// One `Authentication-Results` value (RFC 8601): authserv-id and its checks,
+/// without comments.
+fn parse_auth_results(value: &str) -> (String, Vec<AuthCheck>) {
+    // comments (nested parentheses) can hold anything, ';' included
+    let mut clean = String::with_capacity(value.len());
+    let mut depth = 0u32;
+    let mut escaped = false;
+    for c in value.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if depth > 0 => escaped = true,
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            _ if depth == 0 => clean.push(c),
+            _ => {}
+        }
+    }
+    let mut parts = clean.split(';');
+    let id = parts.next().unwrap_or("").split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    let checks = parts
+        .filter_map(|resinfo| {
+            let mut words = resinfo.split_whitespace();
+            let (method, result) = words.next()?.split_once('=')?;
+            let props = words
+                .filter_map(|w| w.split_once('='))
+                .map(|(k, v)| (k.to_ascii_lowercase(), v.trim_matches('"').to_string()))
+                .collect();
+            Some((method.to_ascii_lowercase(), result.to_ascii_lowercase(), props))
+        })
+        .collect();
+    (id, checks)
+}
+
+/// The provider's `Authentication-Results`, topmost first: `dmarc=pass` for
+/// this `From` domain, or `dkim=pass` with a signing domain aligned with it.
+/// `hme_domain`: original sender's domain of an iCloud Hide My Email message.
+fn auth_results_pass(values: &[String], from_domain: &str, hme_domain: Option<&str>) -> bool {
+    let from = from_domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let Some(first) = values.first() else { return false };
+    if from.is_empty() {
+        return false;
+    }
+    let aligned = |d: &str| {
+        let d = d.trim().trim_end_matches('.').to_ascii_lowercase();
+        let d = d.rsplit_once('@').map_or(d.as_str(), |(_, x)| x);
+        d.contains('.') && (d == from || from.ends_with(&format!(".{d}")) || d.ends_with(&format!(".{from}")))
+    };
+    let pass = |method: &str, result: &str, props: &[(String, String)], hme: Option<&str>| {
+        let has = |k: &str, ok: &dyn Fn(&str) -> bool| props.iter().any(|(n, v)| n == k && ok(v));
+        let same = |d: &str, want: &str| d.trim_end_matches('.').eq_ignore_ascii_case(want.trim().trim_end_matches('.'));
+        result == "pass"
+            && match method {
+                "dmarc" => has("header.from", &|d| same(d, &from) || hme.is_some_and(|h| same(d, h))),
+                "dkim" => has("header.d", &aligned) || has("header.i", &aligned),
+                _ => false,
+            }
+    };
+    let (id, checks) = parse_auth_results(first);
+    if !id.ends_with(".icloud.com") {
+        return !id.contains('=') && checks.iter().any(|(m, r, p)| pass(m, r, p, None));
+    }
+    // iCloud: one header per check, the first verdict of each check counts
+    let mut seen: Vec<String> = Vec::new();
+    for value in values {
+        let (id, checks) = parse_auth_results(value);
+        if !id.ends_with(".icloud.com") {
+            break;
+        }
+        for (m, r, p) in checks {
+            if seen.contains(&m) {
+                continue;
+            }
+            if pass(&m, &r, &p, hme_domain) {
+                return true;
+            }
+            seen.push(m);
+        }
+    }
+    false
+}
+
 fn contact(addr: &mail_parser::Addr) -> Option<Contact> {
     Some(Contact {
         name: addr.name().map(|n| n.trim().to_string()).filter(|n| !n.is_empty()),
@@ -1181,6 +1306,8 @@ pub fn parse_full_with_inline(raw: &[u8], folder: &str, uid: u32, flagged: bool,
         });
     }
 
+    let from = msg.from().and_then(|a| a.first()).and_then(contact);
+    let sender_verified = from.as_ref().is_some_and(|c| sender_verified(&msg, raw, &c.address));
     let full = FullMessage {
         account: String::new(),
         uid,
@@ -1188,7 +1315,7 @@ pub fn parse_full_with_inline(raw: &[u8], folder: &str, uid: u32, flagged: bool,
         in_reply_to: msg.in_reply_to().as_text().map(str::to_string),
         draft,
         subject: msg.subject().unwrap_or("").to_string(),
-        from: msg.from().and_then(|a| a.first()).and_then(contact),
+        from,
         reply_to: contacts(msg.reply_to()),
         to: contacts(msg.to()),
         cc: contacts(msg.cc()),
@@ -1205,6 +1332,7 @@ pub fn parse_full_with_inline(raw: &[u8], folder: &str, uid: u32, flagged: bool,
         attachments,
         inline,
         flagged,
+        sender_verified,
     };
     Ok((full, inline_data))
 }
@@ -1501,6 +1629,73 @@ mod tests {
         assert_eq!(classify("Connection Lost"), Failure::Dropped);
         assert_eq!(classify("Broken pipe (os error 32)"), Failure::Dropped);
         assert_eq!(classify("No Response: [NONEXISTENT] Unknown Mailbox"), Failure::Other);
+    }
+
+    #[test]
+    fn sender_is_verified_only_by_the_provider() {
+        let ok = |values: &[&str], from: &str| auth_results_pass(&values.iter().map(|v| v.to_string()).collect::<Vec<_>>(), from, None);
+        let gmail = "mx.google.com;\r\n       dkim=pass header.i=@bank.example header.s=s1 header.b=abc;\r\n       spf=pass (google.com: domain of a@bank.example designates 1.2.3.4 as permitted sender; really) smtp.mailfrom=a@bank.example;\r\n       dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=bank.example";
+        assert!(ok(&[gmail], "bank.example"));
+        assert!(ok(&[gmail], "BANK.example"));
+        assert!(!ok(&[gmail], "other.example"));
+        assert!(ok(&["mx.example; dmarc=pass action=none header.from=bank.example"], "bank.example"));
+        assert!(ok(&["mx.example; dkim=pass header.d=mail.bank.example"], "bank.example"));
+        assert!(ok(&["mx.example; dkim=pass header.d=bank.example"], "news.bank.example"));
+        // failures, unaligned signatures, SPF alone, results inside comments, no authserv-id
+        assert!(!ok(&["mx.example; dmarc=fail header.from=bank.example"], "bank.example"));
+        assert!(!ok(&["mx.example; dkim=pass header.d=attacker.example"], "bank.example"));
+        assert!(!ok(&["mx.example; dkim=pass header.d=example"], "bank.example"));
+        assert!(!ok(&["mx.example; spf=pass smtp.mailfrom=bank.example"], "bank.example"));
+        assert!(!ok(&["mx.example; dmarc=pass"], "bank.example"));
+        assert!(!ok(&["mx.example (; dmarc=pass header.from=bank.example)"], "bank.example"));
+        assert!(!ok(&["dmarc=pass header.from=bank.example"], "bank.example"));
+        assert!(!ok(&[], "bank.example"));
+        // only the topmost header, unless the provider is iCloud
+        assert!(!ok(&["mx.example; spf=softfail smtp.mailfrom=bank.example", "mx.example; dmarc=pass header.from=bank.example"], "bank.example"));
+        let icloud = |dmarc: &str| {
+            vec![
+                "bimi.icloud.com; bimi=none".to_string(),
+                "arc.icloud.com; arc=none".into(),
+                format!("dmarc.icloud.com; dmarc={dmarc} header.from=bank.example"),
+                "dkim-verifier.icloud.com; dkim=none".into(),
+                "spf.icloud.com; spf=fail smtp.mailfrom=bank.example".into(),
+                // forged by the sender, below the provider's verdicts
+                "dmarc.icloud.com; dmarc=pass header.from=bank.example".into(),
+                "dkim-verifier.icloud.com; dkim=pass header.d=bank.example".into(),
+            ]
+        };
+        assert!(auth_results_pass(&icloud("pass"), "bank.example", None));
+        assert!(!auth_results_pass(&icloud("fail"), "bank.example", None));
+        assert!(!auth_results_pass(&icloud("none"), "bank.example", None));
+        // Hide My Email: From is the icloud.com alias, DMARC is about the original sender
+        assert!(auth_results_pass(&icloud("pass"), "icloud.com", Some("bank.example")));
+        assert!(!auth_results_pass(&icloud("pass"), "icloud.com", Some("other.example")));
+        assert!(!auth_results_pass(&icloud("fail"), "icloud.com", Some("bank.example")));
+        // never with another provider, never through DKIM
+        assert!(!ok(&["mx.google.com; dmarc=fail header.from=icloud.com; dkim=pass header.d=bank.example"], "icloud.com"));
+        assert!(!auth_results_pass(&["mx.google.com; dmarc=pass header.from=bank.example".into()], "icloud.com", Some("bank.example")));
+        let direct = ["dmarc.icloud.com; dmarc=fail header.from=icloud.com".to_string(), "dkim-verifier.icloud.com; dkim=pass header.d=bank.example".into()];
+        assert!(!auth_results_pass(&direct, "icloud.com", Some("bank.example")));
+    }
+
+    #[test]
+    fn only_the_topmost_authentication_results_counts() {
+        let msg = |top: &str, from: &str| {
+            format!(
+                "Authentication-Results: {top}\r\nReceived: from x by mx.example\r\nAuthentication-Results: forged; dmarc=pass header.from=bank.example\r\n{from}Subject: hi\r\nContent-Type: text/html\r\n\r\n<img src=\"https://t.example/p.gif\">\r\n"
+            )
+        };
+        let full = |raw: String| parse_full(raw.as_bytes(), "INBOX", 1, false, false).unwrap().sender_verified;
+        let from = "From: Bank <alerts@bank.example>\r\n";
+        assert!(full(msg("mx.example; dmarc=pass header.from=bank.example", from)));
+        assert!(!full(msg("mx.example; dmarc=fail header.from=bank.example", from)));
+        assert!(!full(msg("mx.example; dmarc=pass header.from=bank.example", &format!("{from}From: x@attacker.example\r\n"))));
+        assert!(!full(format!("{from}Subject: hi\r\n\r\nhi\r\n")));
+        let hme = |s: &str| {
+            format!("Authentication-Results: dmarc.icloud.com; dmarc=pass header.from=bank.example\r\nX-ICLOUD-HME: p=x;d=y;s={s};f=z\r\nFrom: Bank <bank_example_abc@icloud.com>\r\n\r\nhi\r\n")
+        };
+        assert!(full(hme("alerts@bank.example")));
+        assert!(!full(hme("alerts@other.example")));
     }
 
     #[test]

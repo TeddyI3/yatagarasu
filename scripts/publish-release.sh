@@ -14,6 +14,9 @@ tag=v$version
 [[ -f $notes ]] || { echo "Release notes missing: $notes" >&2; exit 1; }
 
 appimage=$(ls "$dir"/*.AppImage) deb=$(ls "$dir"/*.deb) rpm=$(ls "$dir"/*.rpm)
+# only packages signed with the key installed copies trust
+node scripts/verify-signatures.mjs "$appimage" "$deb" "$rpm"
+(cd "$dir" && sha256sum -c --quiet SHA256SUMS)
 base="https://github.com/$repo/releases/download/$tag"
 
 node - "$version" "$notes" "$base" "$appimage" "$deb" "$rpm" > "$dir/latest.json" <<'JS'

@@ -208,7 +208,6 @@
  "How do you want to reply? E.g. “accept and suggest Thursday”": "Come vuoi rispondere? Es. «accetta e proponi giovedì»",
  "If the CLI asks for a sign-in code, paste it here": "Se la CLI chiede un codice di accesso, incollalo qui",
  "Image not found": "Immagine non trovata",
- "Images and other remote content load automatically only for these senders. Add one with “Always from this sender” above a message.": "Immagini e altri contenuti remoti si caricano da soli solo per questi mittenti. Aggiungine uno con «Sempre da questo mittente» sopra un messaggio.",
  "IMAP connection not available": "Connessione IMAP non disponibile",
  "IMAP login failed: {0}{1}": "Login IMAP non riuscito: {0}{1}",
  "IMAP OAuth sign-in failed: {0}": "Accesso OAuth IMAP non riuscito: {0}",
@@ -556,5 +555,7 @@
  "“App registrations” → “New registration”.": "«Registrazioni app» → «Nuova registrazione».",
  "“Create client” → type": "«Crea client» → tipo",
  "“Get started”: app name “Yatagarasu”, your email, audience": "«Inizia»: nome app «Yatagarasu», la tua email, pubblico",
- "“{0}”: the server answered {1}": "«{0}»: il server ha risposto {1}"
+ "“{0}”: the server answered {1}": "«{0}»: il server ha risposto {1}",
+ "Images and other remote content load automatically only for these senders, when your mail provider confirms the message really comes from them. Add one with “Always from this sender” above a message.": "Immagini e altri contenuti remoti si caricano da soli solo per questi mittenti, quando il tuo provider di posta conferma che il messaggio arriva davvero da loro. Aggiungine uno con «Sempre da questo mittente» sopra un messaggio.",
+ "Remote content not loaded: your mail provider could not confirm that this message really comes from {0}.": "Contenuti remoti non caricati: il tuo provider di posta non ha potuto confermare che questo messaggio arrivi davvero da {0}."
 }

@@ -10,6 +10,7 @@
     inline = [],
     source = null,
     sender = null,
+    verified = false,
   }: {
     html: string | null;
     text: string;
@@ -18,16 +19,20 @@
     source?: { account: string; folder: string; uid: number } | null;
     /** sender's address: remote content loads by itself if the user trusts it */
     sender?: string | null;
+    /** the provider confirmed the sender (AUD-021): the From header alone can be forged */
+    verified?: boolean;
   } = $props();
 
   let allowRemote = $state(false);
   let frame = $state<HTMLIFrameElement>();
   let height = $state(200);
 
-  // every new message starts again with remote content blocked, unless the sender is trusted
+  // every new message starts again with remote content blocked, unless the
+  // sender is trusted and the provider confirmed the message comes from them
+  let trusted = $derived(app.trustsSender(sender));
   $effect(() => {
     html;
-    allowRemote = app.trustsSender(sender);
+    allowRemote = trusted && verified;
   });
 
   // Inline images: raw bytes from the backend (ArrayBuffer, no Base64 or
@@ -175,9 +180,13 @@
   {#if prepared.remote && !allowRemote}
     <div class="banner">
       <Icon name="photo" size={15} />
-      <span>{t("Remote content blocked to protect your privacy.")}</span>
+      <span
+        >{trusted
+          ? t("Remote content not loaded: your mail provider could not confirm that this message really comes from {0}.", sender ?? "")
+          : t("Remote content blocked to protect your privacy.")}</span
+      >
       <button class="btn" onclick={() => (allowRemote = true)}>{t("Load")}</button>
-      {#if sender}
+      {#if sender && verified && !trusted}
         <button
           class="btn"
           title={t("Remote content from {0} will load automatically. You can change this in Settings → General.", sender)}
