@@ -1,6 +1,6 @@
 [package]
 name = "yatagarasu"
-version = "0.3.2"
+version = "0.3.3"
 description = "Yatagarasu — mail and calendar client with pluggable AI"
 authors = ["Yatagarasu"]
 edition = "2024"

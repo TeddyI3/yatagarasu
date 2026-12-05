@@ -217,35 +217,36 @@ html[data-motion="reduced"] .spinner {
 }
 
 /* full, macOS style: only transform and opacity, which WebKit animates on the
-   GPU compositor without repainting; spring-like easing as in AppKit */
+   GPU compositor without repainting; spring-like easing as in AppKit.
+   Fill mode "backwards", never "both": a transform kept after the animation
+   makes the element the containing block of position: fixed descendants, and
+   the context menus inside the list, the reader and the calendar would open
+   far from the pointer or clipped. Menus themselves only fade, so that their
+   submenus are never moved. */
 html[data-motion="full"] {
   --spring: cubic-bezier(0.2, 0.9, 0.3, 1.12);
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
 }
 html[data-motion="full"] .backdrop {
-  animation: yata-fade 0.2s ease-out both;
+  animation: yata-fade 0.2s ease-out backwards;
 }
 html[data-motion="full"] .ctx {
-  transform-origin: top left;
-  animation: yata-menu 0.16s var(--ease-out) both;
+  animation: yata-fade 0.12s ease-out backwards;
 }
 html[data-motion="full"] .panel {
-  animation: yata-slide-left 0.28s var(--ease-out) both;
+  animation: yata-slide-left 0.28s var(--ease-out) backwards;
 }
 html[data-motion="full"] .mode-view {
-  animation: yata-fade-rise 0.24s var(--ease-out) both;
+  animation: yata-fade-rise 0.24s var(--ease-out) backwards;
 }
 html[data-motion="full"] .message-in {
-  animation: yata-fade-rise 0.2s var(--ease-out) both;
+  animation: yata-fade-rise 0.2s var(--ease-out) backwards;
 }
 html[data-motion="full"] .update {
-  animation: yata-rise 0.36s var(--spring) both;
+  animation: yata-rise 0.36s var(--spring) backwards;
 }
 @keyframes yata-fade {
   from { opacity: 0; }
-}
-@keyframes yata-menu {
-  from { opacity: 0; transform: scale(0.94); }
 }
 @keyframes yata-slide-left {
   from { opacity: 0; transform: translateX(24px); }
