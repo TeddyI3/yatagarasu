@@ -13,7 +13,7 @@ import {
   type UpdateInfo,
 } from "./api";
 import { categoryOf, dropLegacyTriage, legacyTriage, triageKeyOf, type Category, type Triage } from "./triage";
-import { locale, t } from "./i18n";
+import { locale, t, tn } from "./i18n";
 import { isColor } from "./colors";
 
 export interface PendingLink {
@@ -96,6 +96,9 @@ function mergeLists(a: MessageSummary[], b: MessageSummary[]): MessageSummary[] 
   return out.sort(byDate);
 }
 
+/** most messages in one PDF: each one is laid out in the page before printing */
+const MAX_PDF = 50;
+
 class AppState {
   config = $state<Config | null>(null);
   /** folders per account */
@@ -105,6 +108,12 @@ class AppState {
   messages = $state.raw<MessageSummary[]>([]);
   total = $state(0);
   selected = $state<string | null>(null);
+  /** multi-selection (Ctrl/Shift+click, Ctrl+A): message keys; empty or 2+ */
+  picked = $state.raw<string[]>([]);
+  /** end of the multi-selection that moves with Shift+arrows, kept in view */
+  cursor = $state<string | null>(null);
+  /** where Shift+click and Shift+arrows extend from */
+  private anchor: string | null = null;
   message = $state.raw<FullMessage | null>(null);
   /** other messages of the same conversation */
   thread = $state.raw<MessageSummary[]>([]);
@@ -122,6 +131,8 @@ class AppState {
   colors = $state<Record<string, string>>(loadColors());
   /** senders whose remote content (images) loads without asking, lowercase */
   remoteSenders = $state<string[]>(loadList("remoteSenders"));
+  /** message whose remote content the user loaded by hand (msgKey): also in its PDF */
+  remoteLoaded = $state<string | null>(null);
   /** visible texts of the links of the open message (href -> labels) */
   linkLabels = $state.raw(new Map<string, string[]>());
   pendingLink = $state<PendingLink | null>(null);
@@ -447,6 +458,7 @@ class AppState {
     this.view = view;
     this.search = "";
     this.triageFilter = null;
+    this.clearPicked();
     this.selected = null;
     this.message = null;
     this.thread = [];
@@ -679,6 +691,215 @@ class AppState {
     if (next && msgKey(next) !== this.selected) this.select(next);
   }
 
+  // ---------- multi-selection ----------
+
+  pickedSet = $derived(new Set(this.picked));
+  /** selected messages still in the visible list, in list order */
+  pickedMessages = $derived.by(() => (this.picked.length ? this.visibleMessages.filter((m) => this.pickedSet.has(msgKey(m))) : []));
+  /** two or more messages selected: actions apply to all of them */
+  get multi() {
+    return this.pickedMessages.length > 1;
+  }
+
+  clearPicked() {
+    this.picked = [];
+    this.cursor = null;
+    this.anchor = null;
+  }
+
+  private setPicked(keys: string[], cursor: string) {
+    this.cursor = cursor;
+    if (keys.length > 1) {
+      this.picked = keys;
+      return;
+    }
+    // back to a single message: it opens as with a normal click
+    this.picked = [];
+    const m = keys[0] && this.visibleMessages.find((x) => msgKey(x) === keys[0]);
+    if (m && msgKey(m) !== this.selected) this.select(m);
+  }
+
+  /** Ctrl+click: adds or removes one message (the open one is the first). */
+  pickToggle(m: MessageSummary) {
+    const key = msgKey(m);
+    const base = this.picked.length ? this.picked : this.selected ? [this.selected] : [];
+    const next = base.includes(key) ? base.filter((k) => k !== key) : [...base, key];
+    this.anchor = key;
+    this.setPicked(next, key);
+  }
+
+  /** Shift+click: everything between the anchor and this message. */
+  pickRange(m: MessageSummary) {
+    const list = this.visibleMessages;
+    const from = list.findIndex((x) => msgKey(x) === (this.anchor ?? this.selected));
+    const to = list.findIndex((x) => msgKey(x) === msgKey(m));
+    if (to < 0) return;
+    if (from < 0) return this.pickToggle(m);
+    this.anchor = msgKey(list[from]);
+    const [a, b] = from < to ? [from, to] : [to, from];
+    this.setPicked(list.slice(a, b + 1).map(msgKey), msgKey(m));
+  }
+
+  /** Shift+arrow: extends the selection by one message. */
+  pickStep(delta: number) {
+    const list = this.visibleMessages;
+    const at = list.findIndex((x) => msgKey(x) === (this.cursor ?? this.selected));
+    if (at < 0) return;
+    const next = list[Math.max(0, Math.min(list.length - 1, at + delta))];
+    if (next) this.pickRange(next);
+  }
+
+  /** Ctrl+A: every message loaded in the list. */
+  pickAll() {
+    const list = this.visibleMessages;
+    if (list.length < 2) return;
+    this.anchor = this.selected ?? msgKey(list[0]);
+    this.setPicked(list.map(msgKey), msgKey(list[list.length - 1]));
+  }
+
+  /** selected messages grouped by account and folder: one IMAP command each */
+  private groups(list: MessageSummary[]) {
+    const out = new Map<string, { account: string; folder: string; items: MessageSummary[] }>();
+    for (const m of list) {
+      const k = `${m.account}\u0000${m.folder}`;
+      const g = out.get(k) ?? { account: m.account, folder: m.folder, items: [] };
+      g.items.push(m);
+      out.set(k, g);
+    }
+    return [...out.values()];
+  }
+
+  /** Read/unread or flag on the whole selection. */
+  async pickedFlag(flag: "seen" | "flagged", on: boolean) {
+    const list = this.pickedMessages.filter((m) => m[flag] !== on);
+    if (!list.length) return;
+    const apply = (items: MessageSummary[], value: boolean) => {
+      const keys = new Set(items.map(msgKey));
+      this.messages = this.messages.map((m) => (keys.has(msgKey(m)) ? { ...m, [flag]: value } : m));
+      if (flag === "flagged" && this.message && keys.has(msgKey(this.message))) this.message = { ...this.message, flagged: value };
+      if (flag === "seen")
+        for (const m of items) {
+          const f = this.folderOf(m.account, m.folder);
+          if (f) f.unread = Math.max(0, f.unread + (value ? -1 : 1));
+        }
+    };
+    apply(list, on);
+    const groups = this.groups(list);
+    const res = await Promise.allSettled(groups.map((g) => api.setFlags(g.account, g.folder, g.items.map((m) => m.uid), flag, on)));
+    const failed = res.flatMap((r, i) => (r.status === "rejected" ? [{ g: groups[i], e: r.reason }] : []));
+    for (const { g } of failed) apply(g.items, !on);
+    if (failed.length) return this.notify(errorText(failed[0].e), "error");
+    const n = list.length;
+    this.notify(
+      flag === "seen"
+        ? on
+          ? tn("{0} message marked as read", "{0} messages marked as read", n)
+          : tn("{0} message marked as unread", "{0} messages marked as unread", n)
+        : on
+          ? tn("{0} message flagged", "{0} messages flagged", n)
+          : tn("{0} message unflagged", "{0} messages unflagged", n),
+    );
+  }
+
+  /** Archive, Trash or Junk for the whole selection (each account its own folder). */
+  async pickedMoveTo(role: "trash" | "archive" | "junk") {
+    const list = this.pickedMessages;
+    const targets = new Map<string, string>();
+    for (const account of new Set(list.map((m) => m.account))) {
+      const target = await this.roleTarget(account, role);
+      if (!target) return;
+      targets.set(account, target);
+    }
+    const n = list.length;
+    await this.moveMany(
+      list,
+      (m) => targets.get(m.account)!,
+      role === "trash"
+        ? tn("{0} message moved to Trash", "{0} messages moved to Trash", n)
+        : role === "archive"
+          ? tn("{0} message archived", "{0} messages archived", n)
+          : tn("{0} message moved to Spam", "{0} messages moved to Spam", n),
+    );
+  }
+
+  /** "Move to" for the whole selection: only within one account. */
+  async pickedMoveToFolder(account: string, target: string) {
+    const list = this.pickedMessages.filter((m) => m.account === account);
+    const n = list.length;
+    await this.moveMany(list, () => target, tn("{0} message moved to “{1}”", "{0} messages moved to “{1}”", n, this.folderOf(account, target)?.name ?? target));
+  }
+
+  private async moveMany(list: MessageSummary[], targetOf: (m: MessageSummary) => string, done: string) {
+    const moving = list.filter((m) => targetOf(m) !== m.folder);
+    if (!moving.length) return;
+    const keys = new Set(moving.map(msgKey));
+    const first = this.visibleMessages.findIndex((m) => keys.has(msgKey(m)));
+    this.messages = this.messages.filter((m) => !keys.has(msgKey(m)));
+    this.total = Math.max(0, this.total - moving.length);
+    this.clearPicked();
+    if (!this.selected || keys.has(this.selected)) {
+      this.message = null;
+      this.selected = null;
+      this.thread = [];
+      const list = this.visibleMessages;
+      const next = list[Math.min(Math.max(first, 0), list.length - 1)];
+      if (next) this.select(next);
+    }
+    const groups = this.groups(moving);
+    const res = await Promise.allSettled(
+      groups.map((g) => api.moveMessages(g.account, g.folder, g.items.map((m) => m.uid), targetOf(g.items[0]))),
+    );
+    const failed = res.flatMap((r, i) => (r.status === "rejected" ? [{ g: groups[i], e: r.reason }] : []));
+    if (failed.length) {
+      // the messages that did not move go back to their place
+      const back = failed.flatMap(({ g }) => g.items);
+      this.messages = [...this.messages, ...back].sort(byDate);
+      this.total += back.length;
+      return this.notify(errorText(failed[0].e), "error");
+    }
+    this.notify(done);
+  }
+
+  // ---------- export ----------
+
+  /** The original message as .eml, in a file chosen by the user. */
+  async exportEml(m: { account: string; folder: string; uid: number }) {
+    try {
+      const path = await api.exportEml(m.account, m.folder, m.uid);
+      if (path) this.notify(t("Saved in {0}", path));
+    } catch (e) {
+      this.notify(errorText(e), "error");
+    }
+  }
+
+  /** One PDF with these messages (one per page or more), without marking them as read. */
+  async exportPdf(list: { account: string; folder: string; uid: number }[]) {
+    if (!list.length) return;
+    if (list.length > MAX_PDF) return this.notify(t("At most {0} messages in one PDF", MAX_PDF), "error");
+    try {
+      const open = this.message;
+      const full = await Promise.all(list.map((m) => (open && msgKey(open) === msgKey(m) ? open : api.getMessage(m.account, m.folder, m.uid, true))));
+      const first = full[0];
+      const day = first.date ? new Date(first.date * 1000).toLocaleDateString("sv") + " " : "";
+      const name = full.length === 1 ? `${day}${first.subject || t("message")}` : `${this.viewTitle} – ${tn("{0} message", "{0} messages", full.length)}`;
+      const { printToPdf } = await import("./print");
+      const path = await printToPdf(full, name);
+      if (path) this.notify(t("Saved in {0}", path));
+    } catch (e) {
+      this.notify(errorText(e), "error");
+    }
+  }
+
+  /** The selected messages as .eml files in a folder chosen by the user. */
+  async pickedExportEml() {
+    try {
+      const done = await api.exportEmlMany(this.pickedMessages);
+      if (done) this.notify(tn("{0} message saved in {1}", "{0} messages saved in {1}", done[1], done[0]));
+    } catch (e) {
+      this.notify(errorText(e), "error");
+    }
+  }
+
   private summary(m: { account: string; folder: string; uid: number }) {
     return this.messages.find((x) => msgKey(x) === msgKey(m));
   }
@@ -714,21 +935,28 @@ class AppState {
   }
 
   async moveTo(m: { account: string; folder: string; uid: number }, role: "trash" | "archive" | "junk") {
+    const target = await this.roleTarget(m.account, role);
+    if (target) await this.moveToFolder(m, target, role === "trash" ? t("Moved to Trash") : role === "archive" ? t("Archived") : t("Moved to Spam"));
+  }
+
+  /** Path of the account's Trash/Archive/Junk folder (null after telling why). */
+  private async roleTarget(account: string, role: "trash" | "archive" | "junk"): Promise<string | null> {
     // Gmail has no \Archive: archiving means moving to "All Mail" (\All),
     // which removes the Inbox label.
-    const pick = () => (this.roleFolder(m.account, role) ?? (role === "archive" ? this.roleFolder(m.account, "all") : null))?.path;
+    const pick = () => (this.roleFolder(account, role) ?? (role === "archive" ? this.roleFolder(account, "all") : null))?.path;
     let target = pick();
     if (!target && role === "archive") {
       // no Archive folder on the server: create it (like Thunderbird/Apple Mail)
       try {
-        this.folders[m.account] = await api.ensureArchive(m.account);
+        this.folders[account] = await api.ensureArchive(account);
       } catch (e) {
-        return this.notify(errorText(e), "error");
+        this.notify(errorText(e), "error");
+        return null;
       }
       target = pick();
     }
-    if (!target) return this.notify(t("No “{0}” folder on the server", roleTitle[role]), "error");
-    await this.moveToFolder(m, target, role === "trash" ? t("Moved to Trash") : role === "archive" ? t("Archived") : t("Moved to Spam"));
+    if (!target) this.notify(t("No “{0}” folder on the server", roleTitle[role]), "error");
+    return target ?? null;
   }
 
   /** Moves to any folder of the same account ("Move to" menu). */

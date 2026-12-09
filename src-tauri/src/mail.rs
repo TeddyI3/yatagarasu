@@ -1386,16 +1386,30 @@ pub fn attachment_parts(raw: &[u8]) -> Result<Vec<(String, String, Vec<u8>)>, St
 }
 
 pub fn set_flag(s: &mut Imap, folder: &str, uid: u32, flag: &str, on: bool) -> Result<(), String> {
+    set_flags(s, folder, &[uid], flag, on)
+}
+
+/// UIDs per command in bulk operations: contiguous UIDs collapse into ranges,
+/// scattered ones make a long command line, which servers cap (RFC 7162: 8 KB).
+const UID_CHUNK: usize = 500;
+
+/// Sets or clears a flag on several messages of a folder (multi-selection),
+/// one `UID STORE` per chunk.
+pub fn set_flags(s: &mut Imap, folder: &str, uids: &[u32], flag: &str, on: bool) -> Result<(), String> {
     let flag = match flag {
         "seen" => "\\Seen",
         "flagged" => "\\Flagged",
         "answered" => "\\Answered",
         _ => return Err(tr!("Unknown flag")),
     };
+    if uids.is_empty() {
+        return Ok(());
+    }
     s.select_rw(folder)?;
     let op = if on { "+" } else { "-" };
-    s.uid_store(uid.to_string(), format!("{op}FLAGS.SILENT ({flag})"))
-        .map_err(err)?;
+    for chunk in uids.chunks(UID_CHUNK) {
+        s.uid_store(uid_set(chunk), format!("{op}FLAGS.SILENT ({flag})")).map_err(err)?;
+    }
     Ok(())
 }
 
@@ -1410,16 +1424,26 @@ pub fn mark_all_read(s: &mut Imap, folder: &str) -> Result<(), String> {
 }
 
 pub fn move_message(s: &mut Imap, folder: &str, uid: u32, target: &str) -> Result<(), String> {
+    move_messages(s, folder, &[uid], target)
+}
+
+/// Moves several messages of a folder (multi-selection): `UID MOVE` per chunk,
+/// or COPY + `\Deleted` + EXPUNGE on servers without MOVE.
+pub fn move_messages(s: &mut Imap, folder: &str, uids: &[u32], target: &str) -> Result<(), String> {
     imap_safe(target)?;
-    s.select_rw(folder)?;
-    if s.uid_mv(uid.to_string(), target).is_ok() {
+    if uids.is_empty() {
         return Ok(());
     }
-    s.uid_copy(uid.to_string(), quote(target)).map_err(err)?; // target validated above
-    s.uid_store(uid.to_string(), "+FLAGS.SILENT (\\Deleted)").map_err(err)?;
-    s.uid_expunge(uid.to_string())
-        .or_else(|_| s.expunge())
-        .map_err(err)?;
+    s.select_rw(folder)?;
+    for chunk in uids.chunks(UID_CHUNK) {
+        let set = uid_set(chunk);
+        if s.uid_mv(&set, target).is_ok() {
+            continue;
+        }
+        s.uid_copy(&set, quote(target)).map_err(err)?; // target validated above
+        s.uid_store(&set, "+FLAGS.SILENT (\\Deleted)").map_err(err)?;
+        s.uid_expunge(&set).or_else(|_| s.expunge()).map_err(err)?;
+    }
     Ok(())
 }
 

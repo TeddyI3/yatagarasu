@@ -1,12 +1,12 @@
 <script lang="ts">
-  import { app, roleTitle } from "#lib/state.svelte.js";
+  import { app } from "#lib/state.svelte.js";
   import { displayName, errorText, msgKey } from "#lib/api.js";
   import { shortDate } from "#lib/format.js";
   import { streamAi, type AiStream } from "#lib/ai.js";
   import { categories, parseTriage, triagePrompt, type Category, type Triage } from "#lib/triage.js";
   import Icon from "./Icon.svelte";
   import ContextMenu, { type MenuItem } from "./ContextMenu.svelte";
-  import { folderTree } from "#lib/folders.js";
+  import { exportItems, moveToItems, pickedMenuItems } from "#lib/menus.js";
   import type { MessageSummary } from "#lib/api.js";
   import { t, tn } from "#lib/i18n/index.js";
 
@@ -16,6 +16,7 @@
   let showRecipient = $derived(role === "sent" || role === "drafts");
   let multi = $derived(app.view.kind === "unified");
   let subtitle = $derived.by(() => {
+    if (app.multi) return tn("{0} message selected", "{0} messages selected", app.pickedMessages.length);
     if (app.search) return `${tn("{0} result", "{0} results", app.messages.length)}${app.searchingServer ? ` · ${t("searching the server…")}` : ""}`;
     const parts = [tn("{0} message", "{0} messages", app.total)];
     if (app.viewUnread) parts.push(t("{0} unread", app.viewUnread));
@@ -102,9 +103,9 @@
     app.triageFilter;
     if (scroller) scroller.scrollTop = viewTop = 0;
   });
-  // the selected message (also with j/k) stays visible
+  // the selected message (also with j/k, or the end moved by Shift+arrows) stays visible
   $effect(() => {
-    const key = app.selected;
+    const key = app.picked.length ? app.cursor : app.selected;
     if (!key || !scroller) return;
     const i = app.visibleMessages.findIndex((m) => msgKey(m) === key);
     if (i < 0) return;
@@ -134,9 +135,22 @@
     return k ? app.triage[k] : undefined;
   }
 
-  // quick menu on right click, as in Apple Mail
+  // quick menu on right click, as in Apple Mail: on a multi-selection it acts on all of it
   let menu = $state<{ x: number; y: number; m: MessageSummary } | null>(null);
-  const roleIcon: Record<string, string> = { flagged: "flag" };
+  let menuForPicked = $derived(!!menu && app.multi && app.pickedSet.has(msgKey(menu.m)));
+
+  /** Click with Ctrl (add/remove) or Shift (range), as in Apple Mail and Thunderbird. */
+  function onRowClick(e: MouseEvent, m: MessageSummary) {
+    if (e.shiftKey) app.pickRange(m);
+    else if (e.ctrlKey || e.metaKey) app.pickToggle(m);
+    else {
+      app.clearPicked();
+      app.select(m);
+    }
+  }
+  function isSelected(key: string) {
+    return app.picked.length ? app.pickedSet.has(key) : app.selected === key;
+  }
 
   async function withFull(m: MessageSummary, f: (full: NonNullable<typeof app.message>) => void) {
     const full = await app.fullMessage(m);
@@ -144,9 +158,9 @@
   }
 
   function menuItems(m: MessageSummary): MenuItem[] {
+    if (menuForPicked) return pickedMenuItems();
     const role = app.folderOf(m.account, m.folder)?.role;
-    const tree = folderTree(app.folders[m.account] ?? []);
-    const folders = [...tree.favorites, ...tree.others].filter((x) => x.f.path !== m.folder);
+    const folders = moveToItems(m.account, m.folder, (path) => app.moveToFolder(m, path));
     const items: MenuItem[] = [
       { label: t("Reply"), icon: "reply", hint: "Ctrl+R", action: () => withFull(m, (x) => app.reply(x)) },
       { label: t("Reply All"), icon: "replyAll", hint: "Ctrl+⇧R", action: () => withFull(m, (x) => app.reply(x, true)) },
@@ -164,12 +178,9 @@
       label: t("Move to"),
       icon: "folder",
       disabled: !folders.length,
-      items: folders.map(({ f, depth }) => ({
-        label: `${"\u2003".repeat(depth)}${(f.role && roleTitle[f.role]) || f.name}`,
-        icon: f.role ? (roleIcon[f.role] ?? f.role) : "folder",
-        action: () => app.moveToFolder(m, f.path),
-      })),
+      items: folders,
     });
+    items.push({ label: t("Export"), icon: "download", items: exportItems(m) });
     items.push("sep", { label: t("Delete"), icon: "trash", hint: t("Del"), danger: true, disabled: role === "trash", action: () => app.moveTo(m, "trash") });
     return items;
   }
@@ -254,14 +265,18 @@
       {@const tag = tagOf(m)}
       <button
         class="item"
-        class:selected={app.selected === key}
+        class:selected={isSelected(key)}
         class:unread={!m.seen}
-        class:menu-target={menu && msgKey(menu.m) === key}
+        class:menu-target={menu && !menuForPicked && msgKey(menu.m) === key}
         style:height="{heights[start + j]}px"
-        onclick={() => app.select(m)}
-        ondblclick={() => app.toggleSeen(m)}
+        aria-pressed={isSelected(key)}
+        onmousedown={(e) => e.shiftKey && e.preventDefault()}
+        onclick={(e) => onRowClick(e, m)}
+        ondblclick={(e) => !e.shiftKey && !e.ctrlKey && !e.metaKey && app.toggleSeen(m)}
         oncontextmenu={(e) => {
           e.preventDefault();
+          // right click outside the selection: the menu is for that message only
+          if (app.multi && !app.pickedSet.has(key)) app.clearPicked();
           menu = { x: e.clientX, y: e.clientY, m };
         }}
       >

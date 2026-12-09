@@ -93,17 +93,31 @@
     if (mod && k === "1") { e.preventDefault(); app.setMode("mail"); return; }
     if (mod && k === "2") { e.preventDefault(); app.setMode("calendar"); return; }
     if (app.mode === "calendar") return onCalendarKey(e, mod, k);
-    const m = app.message;
+    // with a multi-selection the open message is hidden: no reply/forward,
+    // and Delete, E, U and L act on all the selected messages
+    const many = app.multi;
+    const m = many ? null : app.message;
+    const picked = app.pickedMessages;
     if (mod && k === "n") { e.preventDefault(); app.compose(); }
     else if (mod && e.shiftKey && k === "r") { e.preventDefault(); if (m) app.reply(m, true); }
     else if (mod && k === "r") { e.preventDefault(); if (m) app.reply(m); }
     else if (mod && e.shiftKey && k === "f") { e.preventDefault(); if (m) app.forward(m); }
     else if (mod && k === "f") { e.preventDefault(); searchInput?.focus(); }
     else if (mod && k === "j") { e.preventDefault(); app.aiOpen = !app.aiOpen; }
+    else if (mod && k === "p") { e.preventDefault(); if (many) app.exportPdf(picked); else if (m) app.exportPdf([m]); }
     else if (mod && k === ",") { e.preventDefault(); app.settingsOpen = true; }
     else if (typing(e)) return;
-    else if (k === "arrowdown" || k === "j") { e.preventDefault(); app.selectRelative(1); }
-    else if (k === "arrowup" || k === "k") { e.preventDefault(); app.selectRelative(-1); }
+    else if (mod && k === "a") { e.preventDefault(); app.pickAll(); }
+    else if (mod) return;
+    else if (k === "escape" && app.picked.length) { e.preventDefault(); app.clearPicked(); }
+    else if (e.shiftKey && (k === "arrowdown" || k === "j")) { e.preventDefault(); app.pickStep(1); }
+    else if (e.shiftKey && (k === "arrowup" || k === "k")) { e.preventDefault(); app.pickStep(-1); }
+    else if (k === "arrowdown" || k === "j") { e.preventDefault(); app.clearPicked(); app.selectRelative(1); }
+    else if (k === "arrowup" || k === "k") { e.preventDefault(); app.clearPicked(); app.selectRelative(-1); }
+    else if (many && (k === "delete" || k === "backspace")) { e.preventDefault(); app.pickedMoveTo("trash"); }
+    else if (many && k === "e") app.pickedMoveTo("archive");
+    else if (many && k === "u") app.pickedFlag("seen", picked.some((x) => !x.seen));
+    else if (many && k === "l") app.pickedFlag("flagged", picked.some((x) => !x.flagged));
     else if ((k === "delete" || k === "backspace") && m) { e.preventDefault(); app.moveTo(m, "trash"); }
     else if (k === "e" && m) app.moveTo(m, "archive");
     else if (k === "u" && m) app.toggleSeen(m);

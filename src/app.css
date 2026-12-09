@@ -257,3 +257,29 @@ html[data-motion="full"] .update {
 @keyframes yata-rise {
   from { opacity: 0; transform: translateY(16px) scale(0.97); }
 }
+
+/* ---------- PDF export (src/lib/print.ts) ---------- */
+
+/* laid out outside the window, so that the iframes get their real height */
+#print-root {
+  position: fixed;
+  left: -10000px;
+  top: 0;
+  width: 720px;
+  background: #fff;
+}
+@media print {
+  #app {
+    display: none !important;
+  }
+  html,
+  body {
+    height: auto;
+    overflow: visible;
+    background: #fff;
+  }
+  #print-root {
+    position: static;
+    width: auto;
+  }
+}

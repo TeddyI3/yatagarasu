@@ -323,3 +323,54 @@ fn e2e_cache_sync() {
     assert!(p.messages.iter().find(|m| m.uid == uids[1]).unwrap().seen);
     let _ = s.logout();
 }
+
+/// Multi-selection: flags and moves on many UIDs, with non-contiguous sets and
+/// more UIDs than one command carries.
+#[test]
+#[ignore]
+fn e2e_bulk() {
+    if std::env::var("YATA_E2E").is_err() {
+        return;
+    }
+    let mut acc = account();
+    acc.username = format!("bulk{}", std::process::id()); // empty mailbox on every run
+    let mut s = mail::Imap::new(mail::connect(&acc, &Creds::Password("pass".into())).expect("login"));
+    let _ = s.create("Projects");
+    let _ = s.create("Trash");
+    let n = 620; // over one chunk of UIDs
+    for i in 0..n {
+        let m = format!("From: a@example.com\r\nTo: b@example.com\r\nSubject: bulk {i}\r\nMessage-ID: <bulk{i}@x>\r\n\r\nbody {i}\r\n");
+        s.append("INBOX", m.as_bytes()).finish().unwrap();
+    }
+    s.select("INBOX").unwrap();
+    let mut uids: Vec<u32> = s.uid_search("ALL").unwrap().into_iter().collect();
+    uids.sort_unstable();
+    assert_eq!(uids.len(), n);
+    let count = |s: &mut mail::Imap, folder: &str, q: &str| {
+        s.select(folder).unwrap();
+        s.uid_search(q).unwrap().len()
+    };
+
+    // every other message: scattered UIDs, two chunks
+    let odd: Vec<u32> = uids.iter().copied().step_by(2).collect();
+    mail::set_flags(&mut s, "INBOX", &odd, "seen", true).expect("bulk seen");
+    assert_eq!(count(&mut s, "INBOX", "SEEN"), odd.len());
+    mail::set_flags(&mut s, "INBOX", &uids, "flagged", true).expect("bulk flag");
+    assert_eq!(count(&mut s, "INBOX", "FLAGGED"), n);
+    mail::set_flags(&mut s, "INBOX", &odd, "flagged", false).expect("bulk unflag");
+    assert_eq!(count(&mut s, "INBOX", "FLAGGED"), n - odd.len());
+    assert!(mail::set_flags(&mut s, "INBOX", &odd, "deleted", true).is_err(), "only known flags");
+    mail::set_flags(&mut s, "INBOX", &[], "seen", true).expect("nothing to do");
+
+    // move: scattered over two chunks, then a contiguous range into a folder
+    mail::move_messages(&mut s, "INBOX", &odd, "Trash").expect("bulk move");
+    assert_eq!(count(&mut s, "INBOX", "ALL"), n - odd.len());
+    assert_eq!(count(&mut s, "Trash", "ALL"), odd.len());
+    assert_eq!(count(&mut s, "Trash", "SEEN"), odd.len(), "flags travel with the messages");
+    let rest: Vec<u32> = uids.iter().copied().skip(1).step_by(2).take(5).collect();
+    mail::move_messages(&mut s, "INBOX", &rest, "Projects").expect("move to folder");
+    assert_eq!(count(&mut s, "Projects", "ALL"), 5);
+    assert!(mail::move_messages(&mut s, "INBOX", &rest, "Bad\r\nA1 DELETE INBOX").is_err(), "target validated");
+    assert_eq!(count(&mut s, "INBOX", "ALL"), n - odd.len() - 5);
+    let _ = s.logout();
+}

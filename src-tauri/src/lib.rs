@@ -6,6 +6,7 @@ mod cache;
 mod calendar;
 mod config;
 mod desktop;
+mod export;
 mod idle;
 mod mail;
 mod oauth;
@@ -729,7 +730,7 @@ fn open_message(app: &AppHandle, account: &str, folder: &str, uid: u32) -> Res<(
 }
 
 #[tauri::command]
-async fn get_message(app: AppHandle, account: String, folder: String, uid: u32) -> Res<mail::FullMessage> {
+async fn get_message(app: AppHandle, account: String, folder: String, uid: u32, peek: Option<bool>) -> Res<mail::FullMessage> {
     let (acc, path, app2) = (account.clone(), folder.clone(), app.clone());
     let (mut m, seen) = blocking(move || {
         let (p, seen) = open_message(&app2, &acc, &path, uid)?;
@@ -742,7 +743,8 @@ async fn get_message(app: AppHandle, account: String, folder: String, uid: u32) 
     })
     .await?;
     m.account = account.clone();
-    if !seen {
+    // peek: read for an export, without marking it as read
+    if !seen && !peek.unwrap_or(false) {
         // mark as read without making the open wait
         let app3 = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
@@ -796,6 +798,49 @@ async fn set_flag(app: AppHandle, account: String, folder: String, uid: u32, fla
     blocking(move || {
         imap(&app).with(&account, |s| mail::set_flag(s, &folder, uid, &flag, on))?;
         mail_cache(&app).set_flag(&account, &folder, uid, &flag, on);
+        Ok(())
+    })
+    .await
+}
+
+/// Most messages in one bulk action (multi-selection), so that a page cannot
+/// queue unbounded IMAP work.
+const MAX_BULK: usize = 10_000;
+
+fn bulk(uids: &[u32]) -> Res<()> {
+    if uids.len() > MAX_BULK {
+        return Err(tr!("Too many messages selected (at most {0})", MAX_BULK));
+    }
+    Ok(())
+}
+
+/// Flag on several messages of one folder (multi-selection).
+#[tauri::command]
+async fn set_flags(app: AppHandle, account: String, folder: String, uids: Vec<u32>, flag: String, on: bool) -> Res<()> {
+    bulk(&uids)?;
+    blocking(move || {
+        imap(&app).with(&account, |s| mail::set_flags(s, &folder, &uids, &flag, on))?;
+        let cache = mail_cache(&app);
+        for &uid in &uids {
+            cache.set_flag(&account, &folder, uid, &flag, on);
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Moves several messages of one folder (multi-selection).
+#[tauri::command]
+async fn move_messages(app: AppHandle, account: String, folder: String, uids: Vec<u32>, target: String) -> Res<()> {
+    bulk(&uids)?;
+    blocking(move || {
+        imap(&app).with(&account, |s| mail::move_messages(s, &folder, &uids, &target))?;
+        let cache = mail_cache(&app);
+        let open = app.state::<OpenMessages>();
+        for &uid in &uids {
+            cache.remove(&account, &folder, uid);
+            open.forget(&account, &folder, uid);
+        }
         Ok(())
     })
     .await
@@ -1117,8 +1162,13 @@ pub fn run() {
             get_message,
             thread_messages,
             set_flag,
+            set_flags,
             mark_folder_read,
             move_message,
+            move_messages,
+            export::export_eml,
+            export::export_eml_many,
+            export::export_pdf,
             delete_message,
             save_attachment,
             open_link,

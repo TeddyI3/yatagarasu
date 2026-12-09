@@ -4,10 +4,20 @@
   import { avatarColor, fileSize, initials, longDate, misleadingName, safeName, shortDate } from "#lib/format.js";
   import Icon from "./Icon.svelte";
   import MailBody from "./MailBody.svelte";
+  import ContextMenu from "./ContextMenu.svelte";
+  import { exportItems, pickedMenuItems, pickedRole } from "#lib/menus.js";
   import { t, tn } from "#lib/i18n/index.js";
 
-  let m = $derived(app.message);
-  let role = $derived(m ? app.folderOf(m.account, m.folder)?.role : null);
+  /** two or more messages selected: the toolbar acts on all of them */
+  let multi = $derived(app.multi);
+  let m = $derived(multi ? null : app.message);
+  let role = $derived(multi ? pickedRole() : m ? app.folderOf(m.account, m.folder)?.role : null);
+  let anyUnread = $derived(app.pickedMessages.some((x) => !x.seen));
+  let anyUnflagged = $derived(app.pickedMessages.some((x) => !x.flagged));
+  let more = $state<{ x: number; y: number } | null>(null);
+  let exportMenu = $state<{ x: number; y: number } | null>(null);
+  let can = $derived(!!m || multi);
+  let flagged = $derived(multi ? !anyUnflagged : !!m?.flagged);
   let isDraft = $derived(!!m && (m.draft || role === "drafts"));
   let showThread = $state(false);
   $effect(() => {
@@ -52,20 +62,39 @@
     <div class="sep"></div>
     <div class="group">
       {#if role !== "archive" && role !== "all"}
-        <button class="tb-btn" title={t("Archive")} aria-label={t("Archive")} disabled={!m} onclick={() => m && app.moveTo(m, "archive")}>
+        <button class="tb-btn" title={t("Archive")} aria-label={t("Archive")} disabled={!can} onclick={() => (multi ? app.pickedMoveTo("archive") : m && app.moveTo(m, "archive"))}>
           <Icon name="archive" size={18} />
         </button>
       {/if}
-      <button class="tb-btn" title={t("Delete (Del)")} aria-label={t("Delete")} disabled={!m || role === "trash"} onclick={() => m && app.moveTo(m, "trash")}>
+      <button class="tb-btn" title={t("Delete (Del)")} aria-label={t("Delete")} disabled={!can || role === "trash"} onclick={() => (multi ? app.pickedMoveTo("trash") : m && app.moveTo(m, "trash"))}>
         <Icon name="trash" size={18} />
       </button>
       {#if role !== "junk"}
-        <button class="tb-btn" title={t("Move to Junk")} aria-label={t("Junk")} disabled={!m} onclick={() => m && app.moveTo(m, "junk")}>
+        <button class="tb-btn" title={t("Move to Junk")} aria-label={t("Junk")} disabled={!can} onclick={() => (multi ? app.pickedMoveTo("junk") : m && app.moveTo(m, "junk"))}>
           <Icon name="junk" size={18} />
         </button>
       {/if}
-      <button class="tb-btn" class:flagged={m?.flagged} title={t("Flag")} aria-label={t("Flag")} disabled={!m} onclick={() => m && app.toggleFlag(m)}>
-        <Icon name="flag" size={18} fill={m?.flagged} />
+      <button
+        class="tb-btn"
+        class:flagged
+        title={t("Flag")}
+        aria-label={t("Flag")}
+        disabled={!can}
+        onclick={() => (multi ? app.pickedFlag("flagged", anyUnflagged) : m && app.toggleFlag(m))}
+      >
+        <Icon name="flag" size={18} fill={flagged} />
+      </button>
+      <button
+        class="tb-btn"
+        title={t("Export (PDF, .eml)")}
+        aria-label={t("Export")}
+        disabled={!can}
+        onclick={(e) => {
+          const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+          exportMenu = { x: r.left, y: r.bottom + 4 };
+        }}
+      >
+        <Icon name="download" size={18} />
       </button>
     </div>
     <div class="drag"></div>
@@ -76,7 +105,30 @@
   </header>
 
   <div class="scroll">
-    {#if m}
+    {#if multi}
+      {@const n = app.pickedMessages.length}
+      <div class="placeholder picked">
+        <div class="stack" aria-hidden="true"><span></span><span></span><span><Icon name="envelope" size={30} /></span></div>
+        <p class="count">{tn("{0} message selected", "{0} messages selected", n)}</p>
+        <div class="actions">
+          <button class="btn" onclick={() => app.pickedFlag("seen", anyUnread)}>
+            <Icon name={anyUnread ? "envelopeOpen" : "envelope"} size={14} />{anyUnread ? t("Mark as read") : t("Mark as unread")}
+          </button>
+          {#if role !== "archive" && role !== "all"}
+            <button class="btn" onclick={() => app.pickedMoveTo("archive")}><Icon name="archive" size={14} />{t("Archive")}</button>
+          {/if}
+          <button class="btn danger" disabled={role === "trash"} onclick={() => app.pickedMoveTo("trash")}><Icon name="trash" size={14} />{t("Delete")}</button>
+          <button
+            class="btn"
+            onclick={(e) => {
+              const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+              more = { x: r.left, y: r.bottom + 4 };
+            }}>{t("More…")}</button
+          >
+        </div>
+        <button class="link" onclick={() => app.clearPicked()}>{t("Deselect all")} <kbd>Esc</kbd></button>
+      </div>
+    {:else if m}
       {#key msgKey(m)}
       <article class="message-in">
         <div class="head">
@@ -152,7 +204,77 @@
   </div>
 </section>
 
+{#if exportMenu && (m || multi)}
+  {@const items = multi
+    ? [
+        { label: t("PDF (one file)…"), icon: "download", hint: "Ctrl+P", action: () => app.exportPdf(app.pickedMessages) },
+        { label: t("Original messages (.eml)…"), icon: "envelope", action: () => app.pickedExportEml() },
+      ]
+    : exportItems(m!)}
+  <ContextMenu x={exportMenu.x} y={exportMenu.y} {items} onclose={() => (exportMenu = null)} />
+{/if}
+
+{#if more && multi}
+  <ContextMenu x={more.x} y={more.y} items={pickedMenuItems()} onclose={() => (more = null)} />
+{/if}
+
 <style>
+  .picked .stack {
+    position: relative;
+    width: 76px;
+    height: 64px;
+  }
+  .picked .stack span {
+    position: absolute;
+    inset: 6px 8px 0;
+    border-radius: 10px;
+    background: var(--bg-input);
+    box-shadow: inset 0 0 0 0.5px var(--separator-strong), 0 1px 3px rgba(0, 0, 0, 0.08);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--accent);
+  }
+  .picked .stack span:nth-child(1) {
+    transform: rotate(-8deg) translate(-6px, 2px);
+  }
+  .picked .stack span:nth-child(2) {
+    transform: rotate(6deg) translate(6px, 1px);
+  }
+  .picked .stack span:nth-child(3) {
+    background: var(--bg);
+  }
+  .picked .count {
+    font-size: 17px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .picked .actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+    max-width: 420px;
+  }
+  .picked .btn {
+    color: var(--text);
+  }
+  .picked .btn.danger {
+    color: var(--danger, #e5484d);
+  }
+  .picked .link {
+    font-size: 12px;
+    color: var(--text-3);
+  }
+  .picked .link:hover {
+    color: var(--text-2);
+  }
+  .picked kbd {
+    font: inherit;
+    padding: 0 5px;
+    border-radius: 4px;
+    box-shadow: inset 0 0 0 0.5px var(--separator-strong);
+  }
   .thread {
     margin: 0 0 14px;
     border-radius: 10px;

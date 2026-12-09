@@ -296,8 +296,16 @@ export const api = {
   cachedThread: (account: string, ids: string[]) => invoke<MessageSummary[]>("cached_thread", { account, ids }),
   triageGet: (keys: { account: string; messageId: string }[]) => invoke<TriageEntry[]>("triage_get", { keys }),
   triagePut: (entries: TriageEntry[]) => invoke<void>("triage_put", { entries }),
-  getMessage: (account: string, folder: string, uid: number) =>
-    invoke<FullMessage>("get_message", { account, folder, uid }),
+  /** peek: for an export, without marking the message as read */
+  getMessage: (account: string, folder: string, uid: number, peek = false) =>
+    invoke<FullMessage>("get_message", { account, folder, uid, peek }),
+  /** original message as .eml, in a file chosen by the user (null: cancelled) */
+  exportEml: (account: string, folder: string, uid: number) => invoke<string | null>("export_eml", { account, folder, uid }),
+  /** several .eml files in a folder chosen by the user: [folder, count] */
+  exportEmlMany: (items: { account: string; folder: string; uid: number }[]) =>
+    invoke<[string, number] | null>("export_eml_many", { items: items.map(({ account, folder, uid }) => ({ account, folder, uid })) }),
+  /** prints #print-root to a PDF chosen by the user (null: cancelled) */
+  exportPdf: (name: string) => invoke<string | null>("export_pdf", { name }),
   /** bytes of an inline image of the message (ArrayBuffer, no Base64) */
   inlinePart: (account: string, folder: string, uid: number, cid: string) =>
     invoke<ArrayBuffer>("inline_part", { account, folder, uid, cid }),
@@ -311,6 +319,12 @@ export const api = {
     invoke<void>("set_flag", { account, folder, uid, flag, on }),
   moveMessage: (account: string, folder: string, uid: number, target: string) =>
     invoke<void>("move_message", { account, folder, uid, target }),
+  /** flag on several messages of one folder (multi-selection) */
+  setFlags: (account: string, folder: string, uids: number[], flag: "seen" | "flagged", on: boolean) =>
+    invoke<void>("set_flags", { account, folder, uids, flag, on }),
+  /** moves several messages of one folder (multi-selection) */
+  moveMessages: (account: string, folder: string, uids: number[], target: string) =>
+    invoke<void>("move_messages", { account, folder, uids, target }),
   deleteMessage: (account: string, folder: string, uid: number) =>
     invoke<void>("delete_message", { account, folder, uid }),
   saveAttachment: (account: string, folder: string, uid: number, index: number) =>

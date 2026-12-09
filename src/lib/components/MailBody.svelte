@@ -1,6 +1,6 @@
 <script lang="ts">
   import { app } from "#lib/state.svelte.js";
-  import { api, type InlinePart } from "#lib/api.js";
+  import { api, msgKey, type InlinePart } from "#lib/api.js";
   import Icon from "./Icon.svelte";
   import { t } from "#lib/i18n/index.js";
 
@@ -11,6 +11,9 @@
     source = null,
     sender = null,
     verified = false,
+    print = false,
+    remote = false,
+    onrendered,
   }: {
     html: string | null;
     text: string;
@@ -21,6 +24,12 @@
     sender?: string | null;
     /** the provider confirmed the sender (AUD-021): the From header alone can be forged */
     verified?: boolean;
+    /** copy for a PDF export: no banner, does not touch the open message's state */
+    print?: boolean;
+    /** remote content allowed anyway (the user loaded it in the reader) */
+    remote?: boolean;
+    /** print: called once the content and its images are laid out */
+    onrendered?: () => void;
   } = $props();
 
   let allowRemote = $state(false);
@@ -32,7 +41,12 @@
   let trusted = $derived(app.trustsSender(sender));
   $effect(() => {
     html;
-    allowRemote = trusted && verified;
+    allowRemote = (trusted && verified) || remote;
+  });
+  const sourceKey = () => (source ? msgKey(source) : null);
+  // plain text: nothing to wait for
+  $effect(() => {
+    if (print && !html) onrendered?.();
   });
 
   // Inline images: raw bytes from the backend (ArrayBuffer, no Base64 or
@@ -119,7 +133,7 @@
 
   // visible texts of the links of the current message, for the anti-phishing warning
   $effect(() => {
-    app.linkLabels = prepared.links;
+    if (!print) app.linkLabels = prepared.links;
   });
 
   let srcdoc = $derived.by(() => {
@@ -161,6 +175,15 @@
       });
     });
     observer.observe(doc.documentElement);
+    if (print) afterImages(doc).then(() => requestAnimationFrame(() => (measure(), onrendered?.())));
+  }
+
+  /** print: waits for the images of the message (at most 8 seconds). Polling:
+   *  listeners do not run inside the sandboxed iframe (see above). */
+  async function afterImages(doc: Document) {
+    for (let waited = 0; waited < 8000 && [...doc.images].some((i) => !i.complete); waited += 100) {
+      await new Promise((ok) => setTimeout(ok, 100));
+    }
   }
   $effect(() => () => observer?.disconnect());
 
@@ -177,7 +200,7 @@
 </script>
 
 {#if html}
-  {#if prepared.remote && !allowRemote}
+  {#if prepared.remote && !allowRemote && !print}
     <div class="banner">
       <Icon name="photo" size={15} />
       <span
@@ -185,7 +208,13 @@
           ? t("Remote content not loaded: your mail provider could not confirm that this message really comes from {0}.", sender ?? "")
           : t("Remote content blocked to protect your privacy.")}</span
       >
-      <button class="btn" onclick={() => (allowRemote = true)}>{t("Load")}</button>
+      <button
+        class="btn"
+        onclick={() => {
+          allowRemote = true;
+          app.remoteLoaded = sourceKey();
+        }}>{t("Load")}</button
+      >
       {#if sender && verified && !trusted}
         <button
           class="btn"
