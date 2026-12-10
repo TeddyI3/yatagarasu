@@ -243,6 +243,12 @@ export interface UpdateInfo {
   notes: string | null;
 }
 
+export interface DaemonStatus {
+  backend: "systemd" | "autostart" | "unsupported";
+  enabled: boolean;
+  running: boolean;
+}
+
 export interface AccountError {
   account: string;
   message: string;
@@ -267,6 +273,8 @@ export const api = {
   oauthImportGoogle: () => invoke<boolean>("oauth_import_google"),
   oauthSetMicrosoft: (clientId: string) => invoke<void>("oauth_set_microsoft", { clientId }),
   savePreferences: (notifications: boolean) => invoke<void>("save_preferences", { notifications }),
+  daemonStatus: () => invoke<DaemonStatus>("daemon_status"),
+  daemonSetEnabled: (enabled: boolean) => invoke<DaemonStatus>("daemon_set_enabled", { enabled }),
   saveAiSettings: (providers: AiProvider[], defaultProvider: string | null, aiStyle: string) =>
     invoke<void>("save_ai_settings", { settings: { providers, defaultProvider, aiStyle } }),
   listFolders: (account: string) => invoke<Folder[]>("list_folders", { account }),

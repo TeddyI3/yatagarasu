@@ -2,7 +2,10 @@
 //! "show in folder" and system notifications (D-Bus on Linux).
 //! No shell: programs receive the URL as a single argument.
 
-use std::{path::Path, process::Command};
+use std::{
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
 use url::Url;
 
 /// Opens only well-formed http(s)/mailto URLs in the default browser.
@@ -75,10 +78,85 @@ pub fn reveal(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Path to the persistent executable of Yatagarasu: inside an AppImage this is
+/// `$APPIMAGE` (because `current_exe()` points to the ephemeral `/tmp/.mount_*`).
+pub fn current_executable() -> Result<PathBuf, String> {
+    #[cfg(target_os = "linux")]
+    if let Some(appimage) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(appimage);
+        if p.is_file() {
+            return validated_exe(p);
+        }
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    validated_exe(exe)
+}
+
+fn validated_exe(path: PathBuf) -> Result<PathBuf, String> {
+    let s = path.to_string_lossy();
+    if s.is_empty() || s.chars().any(|c| matches!(c, '\0' | '\n' | '\r')) {
+        return Err(tr!("Invalid executable path"));
+    }
+    Ok(path)
+}
+
+/// Launches the Yatagarasu GUI window detached (e.g. when the user clicks a
+/// notification while the window is closed).
+pub fn launch_app() -> Result<(), String> {
+    let exe = current_executable()?;
+    let mut cmd = Command::new(&exe);
+    #[cfg(target_os = "linux")]
+    inherit_graphical_env(&mut cmd);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(reap)
+        .map_err(|e| tr!("Could not open Yatagarasu: {0}", e))
+}
+
+/// If the daemon was started by `systemd --user` before the graphical session
+/// imported `DISPLAY`/`WAYLAND_DISPLAY`, pull those variables from systemd's
+/// current user environment so launching the GUI succeeds.
+#[cfg(target_os = "linux")]
+fn inherit_graphical_env(cmd: &mut Command) {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some() {
+        return;
+    }
+    let Ok(out) = Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    const KEYS: &[&str] = &[
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XDG_SESSION_TYPE",
+        "XDG_CURRENT_DESKTOP",
+        "XAUTHORITY",
+    ];
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some((k, v)) = line.split_once('=')
+            && KEYS.contains(&k)
+            && !v.is_empty()
+            && std::env::var_os(k).is_none()
+        {
+            cmd.env(k, v);
+        }
+    }
+}
+
 /// System notification. On Linux it uses org.freedesktop.Notifications; the text
 /// is passed as data, but notification servers interpret a subset of markup,
-/// so we neutralize it.
-pub fn notify(title: &str, body: &str) {
+/// so we neutralize it. Returns the notification ID (used to match click
+/// actions back to Yatagarasu).
+pub fn notify(title: &str, body: &str) -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
         use dbus::arg::{PropMap, Variant};
@@ -86,7 +164,8 @@ pub fn notify(title: &str, body: &str) {
         // one session bus connection for the whole app, recreated only if it drops
         static BUS: OnceLock<Mutex<Option<dbus::blocking::Connection>>> = OnceLock::new();
         let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-        let send = |c: &dbus::blocking::Connection| {
+        let actions = vec!["default".to_string(), crate::i18n::t("Open").to_string()];
+        let send = |c: &dbus::blocking::Connection| -> Option<u32> {
             let proxy = c.with_proxy("org.freedesktop.Notifications", "/org/freedesktop/Notifications", std::time::Duration::from_secs(3));
             let mut hints = PropMap::new();
             hints.insert("desktop-entry".into(), Variant(Box::new("yatagarasu".to_string())));
@@ -95,23 +174,25 @@ pub fn notify(title: &str, body: &str) {
                 .method_call::<(u32,), _, _, _>(
                     "org.freedesktop.Notifications",
                     "Notify",
-                    ("Yatagarasu", 0u32, "mail-unread", esc(title), esc(body), Vec::<String>::new(), hints, -1i32),
+                    ("Yatagarasu", 0u32, "mail-unread", esc(title), esc(body), actions.clone(), hints, -1i32),
                 )
-                .is_ok()
+                .ok()
+                .map(|(id,)| id)
+                .filter(|&id| id != 0)
         };
         let mut bus = BUS.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
         if let Some(c) = bus.as_ref()
-            && send(c) {
-                return;
-            }
-        *bus = dbus::blocking::Connection::new_session().ok();
-        if let Some(c) = bus.as_ref() {
-            send(c);
+            && let Some(id) = send(c)
+        {
+            return Some(id);
         }
+        *bus = dbus::blocking::Connection::new_session().ok();
+        bus.as_ref().and_then(send)
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (title, body);
+        None
     }
 }
 

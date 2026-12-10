@@ -55,7 +55,10 @@ content.
 - Presets for Gmail, Outlook, iCloud, Fastmail
 - Passwords and refresh tokens in the system keyring (Secret Service / KWallet / Keychain); without one, in the
   configuration file with 600 permissions
-- **Real-time mail** with IMAP IDLE and **system notifications** (sender and subject)
+- **Real-time mail** with IMAP IDLE and **system notifications** (sender and subject, clickable to open or focus
+  Yatagarasu); optional **always-on background daemon** (`yatagarasu --daemon`, enabled from *Settings → General* as a
+  `systemd --user` service with XDG autostart fallback) that watches incoming mail without keeping GTK/WebKit in memory
+  and coordinates with the open window over D-Bus so connections and notifications are never duplicated
 - **Local cache** (SQLite) like Apple Mail: folders, lists and messages already seen open immediately, offline too;
   the server is synced in the background downloading only new messages and changed flags, and recent messages (up
   to 4 MB) are prefetched. With CONDSTORE (Gmail, Dovecot…) an unchanged folder costs a single command, and if only

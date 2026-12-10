@@ -2,6 +2,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "Yatagarasu {}\n\nUsage:\n  yatagarasu            Start the mail and calendar client\n  yatagarasu --daemon   Run the headless incoming-mail daemon (Linux)\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        return;
+    }
+    if args.iter().any(|a| a == "--daemon") {
+        if let Err(e) = yatagarasu_lib::run_daemon() {
+            eprintln!("yatagarasu --daemon: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // WebKitGTK: with the DMA-BUF renderer, under Wayland (seen on KDE Plasma)
     // the window stops repainting until it is resized, while still receiving
     // clicks. The shared-memory renderer does not have the problem but uses more

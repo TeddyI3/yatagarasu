@@ -92,6 +92,12 @@ fn save_clients(c: &AppClients) -> Result<(), String> {
     Ok(())
 }
 
+/// Drops the in-memory copy of `oauth-clients.json` so the next call re-reads
+/// it from disk (used by the background daemon on Reload).
+pub fn reload_clients() {
+    *clients_memory().lock().unwrap_or_else(|p| p.into_inner()) = None;
+}
+
 pub fn app_client(provider: &str) -> Option<AppClient> {
     let file = load_clients();
     let (stored, id, secret) = match provider {
@@ -297,6 +303,41 @@ fn refresh_lock(account_id: &str) -> std::sync::Arc<Mutex<()>> {
     L.get_or_init(Default::default).lock().unwrap().entry(account_id.to_string()).or_default().clone()
 }
 
+/// Cross-process advisory lock per account: if the background daemon and the
+/// GUI ever renew an OAuth2 token at the same time, only one exchanges the
+/// refresh token (avoiding conflicts with providers that rotate it).
+#[cfg(not(test))]
+fn cross_process_lock(account_id: &str) -> Option<std::fs::File> {
+    let dir = config::config_dir().ok()?;
+    if !dir.is_dir() {
+        return None;
+    }
+    let safe: String = account_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    if safe.is_empty() {
+        return None;
+    }
+    let path = dir.join(format!(".oauth-{safe}.lock"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&path).ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
+#[cfg(test)]
+fn cross_process_lock(_account_id: &str) -> Option<std::fs::File> {
+    None
+}
+
 /// Valid access token for the account (renewed with the refresh token if expired).
 pub fn access_token(account: &Account) -> Result<String, String> {
     if let Some(t) = cached_token(&account.id) {
@@ -304,13 +345,25 @@ pub fn access_token(account: &Account) -> Result<String, String> {
     }
     let lock = refresh_lock(&account.id);
     let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let _file_guard = cross_process_lock(&account.id);
     if let Some(t) = cached_token(&account.id) {
         return Ok(t);
     }
     let settings = normalize(account.oauth.as_ref().ok_or_else(|| tr!("OAuth configuration missing"))?)?;
     let refresh = match pending().lock().unwrap().get(&account.id).cloned() {
         Some(r) => r,
-        None => config::secret_for(account).map_err(|_| tr!("Sign-in required: press “Sign in” in the settings"))?,
+        None => {
+            if account.fallback_password.is_some() {
+                config::reload()
+                    .account(&account.id)
+                    .ok()
+                    .and_then(|a| a.fallback_password.clone())
+                    .or_else(|| account.fallback_password.clone())
+                    .ok_or_else(|| tr!("Sign-in required: press “Sign in” in the settings"))?
+            } else {
+                config::secret_for(account).map_err(|_| tr!("Sign-in required: press “Sign in” in the settings"))?
+            }
+        }
     };
     let (access, expires, rotated) = token_request(&settings, &[("grant_type", "refresh_token"), ("refresh_token", &refresh)])
         .map_err(|e| tr!("{0}\nSign in again from the account settings.", e))?;
@@ -319,7 +372,7 @@ pub fn access_token(account: &Account) -> Result<String, String> {
         if has_pending(&account.id) {
             pending().lock().unwrap().insert(account.id.clone(), new_refresh);
         } else if account.fallback_password.is_some() || !config::store_secret(&account.id, &new_refresh) {
-            let mut cfg = config::load();
+            let mut cfg = config::reload();
             if let Some(a) = cfg.accounts.iter_mut().find(|a| a.id == account.id) {
                 a.fallback_password = Some(new_refresh);
                 let _ = config::save(&cfg);
