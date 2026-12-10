@@ -154,6 +154,16 @@ pub fn load() -> AppConfig {
     cfg
 }
 
+/// Re-reads the configuration from disk (used by the background daemon after
+/// the GUI updates accounts or preferences, and before saving a rotated
+/// fallback OAuth refresh token).
+pub fn reload() -> AppConfig {
+    known_secrets().lock().unwrap_or_else(|p| p.into_inner()).clear();
+    let cfg = load_from_disk();
+    *memory().write().unwrap_or_else(|p| p.into_inner()) = Some(cfg.clone());
+    cfg
+}
+
 fn load_from_disk() -> AppConfig {
     let mut cfg: AppConfig = match config_path().ok().and_then(|p| fs::read_to_string(p).ok()) {
         Some(s) => serde_json::from_str(&s).unwrap_or_default(),

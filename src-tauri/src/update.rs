@@ -69,6 +69,7 @@ pub async fn update_install(app: AppHandle, pending: State<'_, Pending>) -> Res<
         .download_and_install(|_, _| {}, || {})
         .await
         .map_err(|e| tr!("Update not installed: {0}", e))?;
+    crate::daemon::refresh_after_update();
     app.restart();
 }
 
@@ -93,6 +94,7 @@ pub async fn diagnostics(app: AppHandle) -> Res<String> {
             format!("System: {os}, {}", std::env::consts::ARCH),
             format!("Desktop: {} on {}", env("XDG_CURRENT_DESKTOP"), env("XDG_SESSION_TYPE")),
             format!("AI isolation (bubblewrap): {}", if sandbox::available() { "yes" } else { "no" }),
+            crate::daemon::diagnostic_line(),
             format!("AI programs configured: {}", cfg.providers.len()),
             format!("Accounts: {}", cfg.accounts.len()),
         ];

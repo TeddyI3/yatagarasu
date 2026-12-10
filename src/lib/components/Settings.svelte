@@ -1,9 +1,10 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { getVersion } from "@tauri-apps/api/app";
+  import { listen } from "@tauri-apps/api/event";
   import { getMotion, setMotion, type Motion } from "#lib/motion.js";
   import { app } from "#lib/state.svelte.js";
-  import { api, errorText, type Account, type AiProvider, type OAuthSettings, type PresetInfo } from "#lib/api.js";
+  import { api, errorText, type Account, type AiProvider, type DaemonStatus, type OAuthSettings, type PresetInfo } from "#lib/api.js";
   import { providerRisk, streamAi, type AiStream } from "#lib/ai.js";
   import { avatarColor, initials } from "#lib/format.js";
   import Icon from "./Icon.svelte";
@@ -362,6 +363,38 @@
 
   // ---------- general ----------
   let notifications = $state(app.config?.notifications ?? true);
+  let daemon = $state<DaemonStatus | null>(null);
+  let daemonBusy = $state(false);
+  let daemonAsked = false;
+  $effect(() => {
+    if (tab !== "general" || daemonAsked) return;
+    daemonAsked = true;
+    api.daemonStatus().then((s) => (daemon = s)).catch(() => {});
+  });
+  $effect(() => {
+    if (tab !== "general") return;
+    let unlisten: (() => void) | undefined;
+    let alive = true;
+    listen<DaemonStatus>("daemon://status", (e) => (daemon = e.payload)).then((f) => {
+      if (alive) unlisten = f;
+      else f();
+    });
+    return () => {
+      alive = false;
+      unlisten?.();
+    };
+  });
+  async function toggleDaemon(enable: boolean) {
+    daemonBusy = true;
+    try {
+      daemon = await api.daemonSetEnabled(enable);
+      app.notify(enable ? t("Background mail daemon enabled") : t("Background mail daemon disabled"));
+    } catch (e) {
+      app.notify(errorText(e), "error");
+    } finally {
+      daemonBusy = false;
+    }
+  }
   let version = $state("");
   // applied at once, like the other appearance settings of the system
   let motion = $state<Motion>(getMotion());
@@ -752,6 +785,48 @@
             <small>{t("Yatagarasu stays connected to the Inbox of every account (IMAP IDLE) and shows a system notification with sender and subject.")}</small>
           </span>
         </label>
+
+        <div class="about">
+          <div>
+            <b class="daemon-title">
+              {t("Background mail daemon")}
+              {#if daemon && daemon.backend !== "unsupported"}
+                <span class="pill" class:on={daemon.running}>
+                  {#if daemon.running && daemon.enabled}
+                    {daemon.backend === "systemd" ? t("Active · systemd") : t("Active")}
+                  {:else if daemon.running}
+                    {t("Active (manual)")}
+                  {:else if daemon.enabled}
+                    {t("Enabled (stopped)")}
+                  {:else}
+                    {t("Off")}
+                  {/if}
+                </span>
+              {/if}
+            </b>
+            <small>
+              {#if daemon?.backend === "unsupported"}
+                {t("Available on Linux only.")}
+              {:else}
+                {t("Keeps watching for new mail even when Yatagarasu is closed and starts automatically at login, without keeping a window in memory.")}
+              {/if}
+            </small>
+            {#if daemon?.enabled && !notifications}
+              <small class="warn-inline">{t("Turn on “Notifications for new mail” above to see desktop alerts.")}</small>
+            {/if}
+          </div>
+          {#if daemon && daemon.backend !== "unsupported"}
+            <button
+              class="btn"
+              class:primary={!daemon.enabled}
+              disabled={daemonBusy}
+              onclick={() => toggleDaemon(!daemon!.enabled)}
+            >
+              {#if daemonBusy}<div class="spinner"></div>{/if}
+              {daemon.enabled ? t("Disable") : t("Enable")}
+            </button>
+          {/if}
+        </div>
 
         <div class="about">
           <div>
@@ -1436,6 +1511,26 @@
   }
   .about .btn {
     flex-shrink: 0;
+  }
+  .daemon-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .pill {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: 99px;
+    color: var(--text-2);
+    background: var(--bg-selected-muted);
+  }
+  .pill.on {
+    color: #248a3d;
+    background: color-mix(in srgb, #34c759 16%, transparent);
+  }
+  .warn-inline {
+    color: var(--flag);
   }
   .muted {
     color: var(--text-3);

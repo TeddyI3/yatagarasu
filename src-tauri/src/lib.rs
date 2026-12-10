@@ -5,6 +5,7 @@ mod attachments;
 mod cache;
 mod calendar;
 mod config;
+mod daemon;
 mod desktop;
 mod export;
 mod idle;
@@ -147,6 +148,7 @@ async fn bootstrap(app: AppHandle, limit: u32, unified_limit: u32) -> Res<Boot> 
             }
             folders.insert(id, list);
         }
+        daemon::emit_initial_health(&app);
         Ok(Boot { config, folders, inbox })
     })
     .await
@@ -286,7 +288,12 @@ async fn save_account(app: AppHandle, input: AccountInput) -> Res<SavedAccount> 
         .await?;
     }
     imap(&app).reset(&saved.id);
-    app.state::<idle::Watchers>().restart(&app, &saved.id);
+    let (app2, id) = (app.clone(), saved.id.clone());
+    let _ = blocking(move || {
+        daemon::restart_account(&app2, &id);
+        Ok(())
+    })
+    .await;
     Ok(saved)
 }
 
@@ -311,7 +318,12 @@ async fn delete_account(app: AppHandle, id: String) -> Res<()> {
     })
     .await?;
     imap(&app).reset(&id);
-    app.state::<idle::Watchers>().sync(&app);
+    let app2 = app.clone();
+    let _ = blocking(move || {
+        daemon::sync_or_reload(&app2);
+        Ok(())
+    })
+    .await;
     Ok(())
 }
 
@@ -330,8 +342,9 @@ async fn oauth_connect(account: Account) -> Res<()> {
 /// webview passes no paths.
 #[tauri::command]
 async fn oauth_import_google(app: AppHandle) -> Res<bool> {
+    let app2 = app.clone();
     let picked = tokio::task::spawn_blocking(move || {
-        app.dialog()
+        app2.dialog()
             .file()
             .set_title(i18n::t("Google OAuth credentials (client_secret_….json)"))
             .add_filter("JSON", &["json"])
@@ -346,12 +359,22 @@ async fn oauth_import_google(app: AppHandle) -> Res<bool> {
     }
     let json = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     oauth::import_google_client(&json)?;
+    let _ = blocking(move || {
+        daemon::sync_or_reload(&app);
+        Ok(())
+    })
+    .await;
     Ok(true)
 }
 
 #[tauri::command]
-fn oauth_set_microsoft(client_id: String) -> Res<()> {
-    oauth::set_microsoft_client(&client_id)
+async fn oauth_set_microsoft(app: AppHandle, client_id: String) -> Res<()> {
+    blocking(move || {
+        oauth::set_microsoft_client(&client_id)?;
+        daemon::sync_or_reload(&app);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -361,11 +384,26 @@ fn oauth_cancel() {
 
 #[tauri::command]
 async fn save_preferences(app: AppHandle, notifications: bool) -> Res<()> {
-    let mut cfg = config::load();
-    cfg.notifications = notifications;
-    config::save(&cfg)?;
-    app.state::<idle::Watchers>().sync(&app);
-    Ok(())
+    blocking(move || {
+        let mut cfg = config::load();
+        cfg.notifications = notifications;
+        config::save(&cfg)?;
+        daemon::sync_or_reload(&app);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn daemon_status() -> Res<daemon::DaemonStatus> {
+    blocking(|| Ok(daemon::status())).await
+}
+
+#[tauri::command]
+async fn daemon_set_enabled(app: AppHandle, enabled: bool) -> Res<daemon::DaemonStatus> {
+    let st = blocking(move || daemon::set_enabled(enabled)).await?;
+    let _ = app.emit("daemon://status", st.clone());
+    Ok(st)
 }
 
 #[derive(Deserialize)]
@@ -1059,6 +1097,12 @@ fn is_app_url(url: &Url) -> bool {
     }
 }
 
+/// Runs the headless incoming-mail daemon (`yatagarasu --daemon`), without
+/// initializing GTK, WebKitGTK or Tauri.
+pub fn run_daemon() -> Res<()> {
+    daemon::run_daemon()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1087,7 +1131,7 @@ pub fn run() {
                 })
                 .on_navigation(is_app_url)
                 .build()?;
-            handle.state::<idle::Watchers>().sync(&handle);
+            daemon::start_gui_bridge(&handle);
             // bubblewrap check outside the path of the first get_config
             std::thread::spawn(sandbox::available);
             // closes IMAP sessions idle for more than 5 minutes (one check a minute)
@@ -1149,6 +1193,8 @@ pub fn run() {
             oauth_connect,
             oauth_cancel,
             save_preferences,
+            daemon_status,
+            daemon_set_enabled,
             save_ai_settings,
             list_folders,
             ensure_archive,

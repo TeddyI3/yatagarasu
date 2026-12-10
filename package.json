@@ -1,6 +1,6 @@
 {
   "name": "yatagarasu",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "Mail and calendar client with pluggable AI",
   "type": "module",
   "scripts": {
