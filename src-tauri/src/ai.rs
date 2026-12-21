@@ -672,12 +672,9 @@ mod tests {
             "#!/bin/sh\ni=0\nwhile [ $i -lt 300 ]; do printf x; i=$((i+1)); done\nsleep 0.3\nprintf END\nsleep 0.5\n",
         )
         .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let provider = AiProvider { id: "x".into(), name: "x".into(), command: script.display().to_string(), sandbox: false, allow: vec![] };
+        // run through sh, never executed itself: executing a file just written
+        // fails with "Text file busy" when another test forks meanwhile
+        let provider = AiProvider { id: "x".into(), name: "x".into(), command: format!("sh {}", script.display()), sandbox: false, allow: vec![] };
         let started = std::time::Instant::now();
         let out = std::sync::Arc::new(Mutex::new(Vec::<(String, std::time::Duration)>::new()));
         let sink = out.clone();
@@ -701,15 +698,12 @@ mod tests {
         let wd = new_workdir().unwrap();
         let script = wd.path().join("fake-cli");
         std::fs::write(&script, "#!/bin/sh\necho 'Visit https://accounts.example/auth?x=1' >&2\nread code\necho \"OK $code $1\"\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        // run through sh, never executed itself: executing a file just written
+        // fails with "Text file busy" when another test forks meanwhile
         let provider = AiProvider {
             id: "x".into(),
             name: "x".into(),
-            command: format!("{} {{prompt}}", script.display()),
+            command: format!("sh {} {{prompt}}", script.display()),
             sandbox: false,
             allow: vec![],
         };
