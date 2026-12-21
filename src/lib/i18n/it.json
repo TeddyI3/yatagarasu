@@ -620,5 +620,12 @@
  "Keeps watching for new mail even when Yatagarasu is closed and starts automatically at login, without keeping a window in memory.": "Controlla l'arrivo di nuove email anche quando Yatagarasu è chiuso e si avvia automaticamente al login, senza tenere la finestra in memoria.",
  "Turn on “Notifications for new mail” above to see desktop alerts.": "Attiva «Notifiche per le nuove email» qui sopra per mostrare gli avvisi di sistema.",
  "Enable": "Attiva",
- "Disable": "Disattiva"
+ "Disable": "Disattiva",
+ "Expand sidebar (Ctrl+B)": "Espandi la barra laterale (Ctrl+B)",
+ "Collapse sidebar (Ctrl+B)": "Riduci la barra laterale (Ctrl+B)",
+ "Expand sidebar": "Espandi la barra laterale",
+ "Collapse sidebar": "Riduci la barra laterale",
+ "{0}: show folders": "{0}: mostra le cartelle",
+ "{0}: hide folders": "{0}: nascondi le cartelle",
+ "Other folders": "Altre cartelle"
 }

@@ -124,6 +124,7 @@ content.
 | `Ctrl+F` | Search |
 | `Ctrl+,` | Settings |
 | `Ctrl+1` / `Ctrl+2` | Mail / Calendar |
+| `Ctrl+B` | Icon-only sidebar on/off (click an account's monogram, or its name, to fold its folders) |
 | `↑ ↓` or `j k` | Previous/next message |
 | `Del` · `e` · `u` · `l` | Trash · Archive · Read/unread · Flag |
 | `Ctrl+Enter` / `Ctrl+S` | Send / Save draft (in the composer) |
@@ -211,6 +212,7 @@ account (*Manual settings*) remains possible.
 npm install
 npm run tauri dev      # run in development
 npm run check          # Svelte/TS type check
+npm test               # frontend logic (Node's own test runner)
 cd src-tauri && cargo test
 ```
 

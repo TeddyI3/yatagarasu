@@ -15,6 +15,7 @@ import {
 import { categoryOf, dropLegacyTriage, legacyTriage, triageKeyOf, type Category, type Triage } from "./triage";
 import { locale, t, tn } from "./i18n";
 import { isColor } from "./colors";
+import { parseSidebar, toggleFolded, toggleMini, SIDEBAR_KEY, type SidebarPrefs } from "./sidebar";
 
 export interface PendingLink {
   url: string;
@@ -129,6 +130,8 @@ class AppState {
   aiOpen = $state(false);
   /** mail or calendar (remembered between launches) */
   mode = $state<"mail" | "calendar">(localStorage.getItem("mode") === "calendar" ? "calendar" : "mail");
+  /** icon-only mode and folded accounts, kept between sessions (issue #7) */
+  sidebar = $state<SidebarPrefs>(parseSidebar(localStorage.getItem(SIDEBAR_KEY)));
   /** colors chosen by the user: key "account" for an account, "account\0path" for a folder */
   colors = $state<Record<string, string>>(loadColors());
   /** senders whose remote content (images) loads without asking, lowercase */
@@ -222,6 +225,21 @@ class AppState {
   colorOf(account: string, path?: string): string | null {
     return (path !== undefined ? this.colors[`${account}\u0000${path}`] : undefined) ?? this.colors[account] ?? null;
   }
+  private saveSidebar(next: SidebarPrefs) {
+    this.sidebar = next;
+    localStorage.setItem(SIDEBAR_KEY, JSON.stringify(next));
+  }
+
+  /** Icon-only sidebar on/off (Ctrl+B). */
+  toggleSidebar() {
+    this.saveSidebar(toggleMini(this.sidebar));
+  }
+
+  /** Shows or hides one account's folders; the other accounts stay as they are. */
+  toggleAccountFolded(account: string) {
+    this.saveSidebar(toggleFolded(this.sidebar, account, this.accounts.map((a) => a.id)));
+  }
+
   setColor(key: string, color: string | null) {
     const next = { ...this.colors };
     if (color && isColor(color)) next[key] = color.toLowerCase();

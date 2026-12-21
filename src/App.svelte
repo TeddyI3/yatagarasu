@@ -90,6 +90,7 @@
     if (app.draft || app.settingsOpen || app.pendingLink || cal.editing) return;
     const mod = e.ctrlKey || e.metaKey;
     const k = e.key.toLowerCase();
+    if (mod && k === "b") { e.preventDefault(); app.toggleSidebar(); return; }
     if (mod && k === "1") { e.preventDefault(); app.setMode("mail"); return; }
     if (mod && k === "2") { e.preventDefault(); app.setMode("calendar"); return; }
     if (app.mode === "calendar") return onCalendarKey(e, mod, k);
@@ -149,7 +150,7 @@
 <svelte:window onkeydown={onKey} />
 
 <div class="window">
-  <div class="sidebar"><Sidebar /></div>
+  <div class="sidebar" class:mini={app.sidebar.mini}><Sidebar /></div>
   {#if app.mode === "calendar"}
     <div class="reader mode-view"><CalendarView /></div>
   {:else}
@@ -191,6 +192,12 @@
   .sidebar {
     width: 220px;
     flex-shrink: 0;
+    overflow: hidden;
+    transition: width 0.18s ease;
+  }
+  /* two classes: wins over the narrow-window width below */
+  .sidebar.mini {
+    width: 52px;
   }
   .list {
     width: 360px;
