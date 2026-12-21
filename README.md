@@ -124,7 +124,9 @@ content.
 | `Ctrl+F` | Search |
 | `Ctrl+,` | Settings |
 | `Ctrl+1` / `Ctrl+2` | Mail / Calendar |
-| `Ctrl+B` | Icon-only sidebar on/off (click an account's monogram, or its name, to fold its folders) |
+| `Ctrl+K` | Command palette: every action, folder and person, filtered as you type |
+| `V` | Move the open message to a folder (in the palette) |
+| `Ctrl+B` | Show/hide the sidebar; the rail with Mail, Calendar and the accounts stays (click an account's letter to see only that account) |
 | `↑ ↓` or `j k` | Previous/next message |
 | `Del` · `e` · `u` · `l` | Trash · Archive · Read/unread · Flag |
 | `Ctrl+Enter` / `Ctrl+S` | Send / Save draft (in the composer) |

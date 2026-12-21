@@ -3,8 +3,10 @@ import { locale, t } from "./i18n";
 // Formatters created once: toLocale*String with options creates a new one on
 // every call, that is for every row of the list on every render.
 const fmtTime = new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit" });
-const fmtWeekday = new Intl.DateTimeFormat(locale, { weekday: "long" });
-const fmtShort = new Intl.DateTimeFormat(locale, { day: "2-digit", month: "2-digit", year: "2-digit" });
+// short forms: the list's date column stays narrow ("Wed", "14 Dec", "14 Dec 2025")
+const fmtWeekday = new Intl.DateTimeFormat(locale, { weekday: "short" });
+const fmtDayMonth = new Intl.DateTimeFormat(locale, { day: "numeric", month: "short" });
+const fmtShort = new Intl.DateTimeFormat(locale, { day: "numeric", month: "short", year: "numeric" });
 const fmtLong = new Intl.DateTimeFormat(locale, {
   weekday: "long",
   day: "numeric",
@@ -34,10 +36,10 @@ export function shortDate(ts: number | null): string {
   if (days === 0) return fmtTime.format(d);
   if (days === 1) return t("Yesterday");
   if (days > 1 && days < 7) {
-    const w = fmtWeekday.format(d);
+    const w = fmtWeekday.format(d).replace(/\.$/, "");
     return w[0].toUpperCase() + w.slice(1);
   }
-  return fmtShort.format(d);
+  return d.getFullYear() === new Date().getFullYear() ? fmtDayMonth.format(d) : fmtShort.format(d);
 }
 
 export function longDate(ts: number | null): string {

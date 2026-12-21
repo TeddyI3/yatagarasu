@@ -15,7 +15,7 @@ import {
 import { categoryOf, dropLegacyTriage, legacyTriage, triageKeyOf, type Category, type Triage } from "./triage";
 import { locale, t, tn } from "./i18n";
 import { isColor } from "./colors";
-import { parseSidebar, toggleFolded, toggleMini, SIDEBAR_KEY, type SidebarPrefs } from "./sidebar";
+import { parseSidebar, toggleFolded, toggleMini, withScope, SIDEBAR_KEY, type SidebarPrefs } from "./sidebar";
 
 export interface PendingLink {
   url: string;
@@ -125,6 +125,14 @@ class AppState {
   searchingServer = $state(false);
   draft = $state<Draft | null>(null);
   settingsOpen = $state(false);
+  /** command palette (Ctrl+K); "move" opens it on the folder list for the open message (V) */
+  paletteOpen = $state(false);
+  paletteMode = $state<"all" | "move">("all");
+
+  openPalette(mode: "all" | "move" = "all") {
+    this.paletteMode = mode;
+    this.paletteOpen = true;
+  }
   /** tab shown when Settings opens */
   settingsTab = $state<"account" | "ai" | "general">("account");
   aiOpen = $state(false);
@@ -230,7 +238,7 @@ class AppState {
     localStorage.setItem(SIDEBAR_KEY, JSON.stringify(next));
   }
 
-  /** Icon-only sidebar on/off (Ctrl+B). */
+  /** Sidebar pane shown or hidden, the rail stays (Ctrl+B). */
   toggleSidebar() {
     this.saveSidebar(toggleMini(this.sidebar));
   }
@@ -238,6 +246,27 @@ class AppState {
   /** Shows or hides one account's folders; the other accounts stay as they are. */
   toggleAccountFolded(account: string) {
     this.saveSidebar(toggleFolded(this.sidebar, account, this.accounts.map((a) => a.id)));
+  }
+
+  /** Account the window is limited to (the letters in the rail); null = all accounts. */
+  get scope(): string | null {
+    const s = this.sidebar.scope;
+    return s && this.accounts.some((a) => a.id === s && a.hasSecret) ? s : null;
+  }
+
+  /**
+   * Limits the window to one account and opens its Inbox, or goes back to all
+   * accounts and the unified Inbox.
+   */
+  setScope(account: string | null) {
+    this.saveSidebar(withScope(this.sidebar, account, this.accounts.map((a) => a.id)));
+    if (this.mode !== "mail") return;
+    if (account) {
+      const inbox = this.roleFolder(account, "inbox") ?? this.folders[account]?.[0];
+      if (inbox) this.openView({ kind: "folder", account, path: inbox.path });
+    } else if (this.accounts.filter((a) => a.hasSecret).length > 1) {
+      this.openView({ kind: "unified" });
+    }
   }
 
   setColor(key: string, color: string | null) {
@@ -475,6 +504,10 @@ class AppState {
       view.kind === this.view.kind &&
       (view.kind === "unified" || (this.view.kind === "folder" && view.account === this.view.account && view.path === this.view.path));
     if (same && !this.search) return;
+    // opening another account's folder (from the palette, a link…) moves the scope there
+    const scope = this.scope;
+    if (view.kind === "unified" && scope) this.saveSidebar(withScope(this.sidebar, null, []));
+    else if (view.kind === "folder" && scope && scope !== view.account) this.saveSidebar(withScope(this.sidebar, view.account, this.accounts.map((a) => a.id)));
     this.view = view;
     this.search = "";
     this.triageFilter = null;

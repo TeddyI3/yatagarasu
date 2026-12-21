@@ -145,7 +145,7 @@
 <base target="_blank">
 <style>
   html,body{margin:0;padding:0;background:#fff;color:#1d1d1f}
-  body{font:14px/1.5 -apple-system,"Inter Variable","Segoe UI",system-ui,sans-serif;padding:4px 2px;overflow-wrap:anywhere}
+  body{font:14px/1.5 -apple-system,"Geist","Segoe UI",system-ui,sans-serif;padding:4px 2px;overflow-wrap:anywhere}
   img{max-width:100%;height:auto}
   table{max-width:100%}
   blockquote{margin:0 0 0 4px;padding-left:12px;border-left:2px solid #c7c7cc;color:#555}

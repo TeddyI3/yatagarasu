@@ -445,7 +445,7 @@
     background: var(--bg-hover);
   }
   .num.today {
-    background: var(--danger);
+    background: var(--accent);
     color: #fff;
     font-weight: 700;
   }
@@ -547,7 +547,7 @@
   }
   .day-head.today .dn {
     color: #fff;
-    background: var(--danger);
+    background: var(--accent);
     border-radius: 13px;
     min-width: 26px;
     padding: 0 6px;
@@ -700,7 +700,7 @@
     left: 0;
     right: 0;
     height: 2px;
-    background: var(--danger);
+    background: var(--accent);
     pointer-events: none;
     z-index: 2;
   }
@@ -712,6 +712,6 @@
     width: 10px;
     height: 10px;
     border-radius: 50%;
-    background: var(--danger);
+    background: var(--accent);
   }
 </style>

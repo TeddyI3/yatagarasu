@@ -205,8 +205,9 @@
     height: 100%;
     display: flex;
     flex-direction: column;
-    border-left: 0.5px solid var(--separator);
-    background: var(--bg-sidebar);
+    border-radius: 12px;
+    background: var(--island);
+    overflow: hidden;
   }
   .top {
     height: 52px;

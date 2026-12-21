@@ -1,11 +1,11 @@
 <script lang="ts">
   import { app } from "#lib/state.svelte.js";
   import { api, displayName, errorText, msgKey, type Contact } from "#lib/api.js";
-  import { avatarColor, fileSize, initials, longDate, misleadingName, safeName, shortDate } from "#lib/format.js";
+  import { fileSize, initials, longDate, misleadingName, safeName, shortDate } from "#lib/format.js";
   import Icon from "./Icon.svelte";
   import MailBody from "./MailBody.svelte";
   import ContextMenu from "./ContextMenu.svelte";
-  import { exportItems, pickedMenuItems, pickedRole } from "#lib/menus.js";
+  import { exportItems, moveToItems, pickedMenuItems, pickedRole } from "#lib/menus.js";
   import { t, tn } from "#lib/i18n/index.js";
 
   /** two or more messages selected: the toolbar acts on all of them */
@@ -26,6 +26,22 @@
     showThread = false;
   });
 
+  let moveMenu = $state<{ x: number; y: number } | null>(null);
+  /** the open message's account, its mark and its folder, for the line under the title */
+  let account = $derived.by(() => {
+    if (!m) return null;
+    const live = app.accounts.filter((a) => a.hasSecret);
+    const i = live.findIndex((a) => a.id === m!.account);
+    const a = live[i];
+    return a ? { name: a.name || a.email, email: a.email, mark: app.colors[a.id] ?? `var(--acct-${(i % 6) + 1})` } : null;
+  });
+  let folderName = $derived(m ? (app.folderOf(m.account, m.folder)?.name ?? m.folder) : "");
+  let firstName = $derived(m ? displayName(m.from).split(/\s+/)[0] : "");
+  const at = (e: MouseEvent) => {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    return { x: r.left, y: r.bottom + 4 };
+  };
+
   function list(cs: Contact[]) {
     return cs.map((c) => displayName(c)).join(", ");
   }
@@ -42,65 +58,37 @@
 </script>
 
 <section class="reader">
-  <header>
-    <div class="group">
-      {#if isDraft}
-        <button class="tb-btn edit" title={t("Edit draft")} aria-label={t("Edit draft")} onclick={() => m && app.editDraft(m)}>
-          <Icon name="compose" size={18} />
-        </button>
-      {/if}
-      <button class="tb-btn" title={t("Reply (Ctrl+R)")} aria-label={t("Reply")} disabled={!m} onclick={() => m && app.reply(m)}>
-        <Icon name="reply" size={18} />
+  <header role="toolbar" aria-label={t("Message actions")}>
+    {#if isDraft}
+      <button class="tb-btn labeled" title={t("Edit draft")} onclick={() => m && app.editDraft(m)}>
+        <Icon name="compose" size={15} /><span>{t("Edit draft")}</span>
       </button>
-      <button class="tb-btn" title={t("Reply All (Ctrl+Shift+R)")} aria-label={t("Reply All")} disabled={!m} onclick={() => m && app.reply(m, true)}>
-        <Icon name="replyAll" size={18} />
+    {/if}
+    {#if role !== "archive" && role !== "all"}
+      <button class="tb-btn labeled" title={t("Archive (E)")} disabled={!can} onclick={() => (multi ? app.pickedMoveTo("archive") : m && app.moveTo(m, "archive"))}>
+        <Icon name="archive" size={15} /><span>{t("Archive")}</span>
       </button>
-      <button class="tb-btn" title={t("Forward (Ctrl+Shift+F)")} aria-label={t("Forward")} disabled={!m} onclick={() => m && app.forward(m)}>
-        <Icon name="forward" size={18} />
+    {/if}
+    <button class="tb-btn labeled" title={t("Move to")} disabled={!m} onclick={(e) => (moveMenu = at(e))}>
+      <Icon name="folder" size={15} /><span>{t("Move")}</span>
+    </button>
+    <button class="tb-btn" class:flagged title={t("Flag (L)")} aria-label={t("Flag")} disabled={!can} onclick={() => (multi ? app.pickedFlag("flagged", anyUnflagged) : m && app.toggleFlag(m))}>
+      <Icon name="flag" size={15} fill={flagged} />
+    </button>
+    <button class="tb-btn" title={t("Delete (Del)")} aria-label={t("Delete")} disabled={!can || role === "trash"} onclick={() => (multi ? app.pickedMoveTo("trash") : m && app.moveTo(m, "trash"))}>
+      <Icon name="trash" size={15} />
+    </button>
+    {#if role !== "junk"}
+      <button class="tb-btn" title={t("Move to Junk")} aria-label={t("Junk")} disabled={!can} onclick={() => (multi ? app.pickedMoveTo("junk") : m && app.moveTo(m, "junk"))}>
+        <Icon name="junk" size={15} />
       </button>
-    </div>
-    <div class="sep"></div>
-    <div class="group">
-      {#if role !== "archive" && role !== "all"}
-        <button class="tb-btn" title={t("Archive")} aria-label={t("Archive")} disabled={!can} onclick={() => (multi ? app.pickedMoveTo("archive") : m && app.moveTo(m, "archive"))}>
-          <Icon name="archive" size={18} />
-        </button>
-      {/if}
-      <button class="tb-btn" title={t("Delete (Del)")} aria-label={t("Delete")} disabled={!can || role === "trash"} onclick={() => (multi ? app.pickedMoveTo("trash") : m && app.moveTo(m, "trash"))}>
-        <Icon name="trash" size={18} />
-      </button>
-      {#if role !== "junk"}
-        <button class="tb-btn" title={t("Move to Junk")} aria-label={t("Junk")} disabled={!can} onclick={() => (multi ? app.pickedMoveTo("junk") : m && app.moveTo(m, "junk"))}>
-          <Icon name="junk" size={18} />
-        </button>
-      {/if}
-      <button
-        class="tb-btn"
-        class:flagged
-        title={t("Flag")}
-        aria-label={t("Flag")}
-        disabled={!can}
-        onclick={() => (multi ? app.pickedFlag("flagged", anyUnflagged) : m && app.toggleFlag(m))}
-      >
-        <Icon name="flag" size={18} fill={flagged} />
-      </button>
-      <button
-        class="tb-btn"
-        title={t("Export (PDF, .eml)")}
-        aria-label={t("Export")}
-        disabled={!can}
-        onclick={(e) => {
-          const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-          exportMenu = { x: r.left, y: r.bottom + 4 };
-        }}
-      >
-        <Icon name="download" size={18} />
-      </button>
-    </div>
-    <div class="drag"></div>
-    <button class="ai-btn" class:on={app.aiOpen} title={t("AI Assistant (Ctrl+J)")} onclick={() => (app.aiOpen = !app.aiOpen)}>
-      <Icon name="sparkles" size={16} />
-      <span>{t("Assistant")}</span>
+    {/if}
+    <span class="drag"></span>
+    <button class="tb-btn" title={t("Export (PDF, .eml)")} aria-label={t("Export")} disabled={!can} onclick={(e) => (exportMenu = at(e))}>
+      <Icon name="download" size={15} />
+    </button>
+    <button class="tb-btn labeled" class:on={app.aiOpen} title={t("AI Assistant (Ctrl+J)")} onclick={() => (app.aiOpen = !app.aiOpen)}>
+      <Icon name="sparkles" size={15} /><span>{t("Assistant")}</span>
     </button>
   </header>
 
@@ -118,76 +106,74 @@
             <button class="btn" onclick={() => app.pickedMoveTo("archive")}><Icon name="archive" size={14} />{t("Archive")}</button>
           {/if}
           <button class="btn danger" disabled={role === "trash"} onclick={() => app.pickedMoveTo("trash")}><Icon name="trash" size={14} />{t("Delete")}</button>
-          <button
-            class="btn"
-            onclick={(e) => {
-              const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-              more = { x: r.left, y: r.bottom + 4 };
-            }}>{t("More…")}</button
-          >
+          <button class="btn" onclick={(e) => (more = at(e))}>{t("More…")}</button>
         </div>
         <button class="link" onclick={() => app.clearPicked()}>{t("Deselect all")} <kbd>Esc</kbd></button>
       </div>
     {:else if m}
       {#key msgKey(m)}
       <article class="message-in">
-        <div class="head">
-          <div class="avatar" style:background={avatarColor(m.from?.address ?? "?")}>
-            {initials(displayName(m.from))}
-          </div>
-          <div class="who">
-            <div class="row1">
-              <span class="name">{displayName(m.from)}</span>
-              <span class="date">{longDate(m.date)}</span>
-            </div>
-            {#if m.from}
-              <div class="addr">{m.from.address}</div>
-              {@const fake = misleadingName(m.from.name, m.from.address)}
-              {#if fake}
-                <div class="warn"><Icon name="junk" size={12} /> {t("The name shows “{0}” but the real sender is {1}", fake, m.from.address)}</div>
-              {/if}
-            {/if}
-            <div class="subject">{m.subject || t("(no subject)")}</div>
-            <div class="rcpt">
-              <span class="k">{t("To:")}</span> {list(m.to)}
-              {#if m.cc.length}<br /><span class="k">Cc:</span> {list(m.cc)}{/if}
-            </div>
-          </div>
+        <h1 class="subject">{m.subject || t("(no subject)")}</h1>
+        <div class="meta">
+          {#if account}
+            <span class="acct"><span class="mark" style:background={account.mark}></span>{account.name}</span>
+            <span>{account.email}</span>
+          {/if}
+          <span class="chip">{folderName}</span>
         </div>
 
-        {#if app.thread.length}
-          <div class="thread">
-            <button class="thread-head" onclick={() => (showThread = !showThread)}>
-              <Icon name="chevronDown" size={12} />
-              {t("Conversation")} · {tn("{0} message", "{0} messages", app.thread.length + 1)}
-            </button>
-            {#if showThread}
-              {#each app.thread as t (msgKey(t))}
-                <button class="thread-item" onclick={() => app.select(t)}>
-                  <span class="t-from">{displayName(t.from)}</span>
-                  <span class="t-subj">{t.preview || t.subject}</span>
-                  <span class="t-date">{shortDate(t.date)}</span>
+        {#each app.thread as th (msgKey(th))}
+          <button class="card folded" onclick={() => app.select(th)}>
+            <span class="avatar">{initials(displayName(th.from))}</span>
+            <span class="fold-text">
+              <span class="name">{displayName(th.from)}</span>
+              <span class="snippet">{th.preview || th.subject}</span>
+            </span>
+            <span class="when">{shortDate(th.date)}</span>
+            <span class="chev"><Icon name="chevronRight" size={13} /></span>
+          </button>
+        {/each}
+
+        <section class="card open">
+          <div class="head">
+            <span class="avatar">{initials(displayName(m.from))}</span>
+            <div class="who">
+              <div class="name">{displayName(m.from)} <span class="addr">{m.from?.address ?? ""}</span></div>
+              <div class="rcpt">
+                {t("To:")} {list(m.to)}{#if m.cc.length} · Cc: {list(m.cc)}{/if}
+              </div>
+            </div>
+            <button class="tb-btn" title={t("Reply (Ctrl+R)")} aria-label={t("Reply")} onclick={() => m && app.reply(m)}><Icon name="reply" size={15} /></button>
+            <button class="tb-btn" title={t("Reply All (Ctrl+Shift+R)")} aria-label={t("Reply All")} onclick={() => m && app.reply(m, true)}><Icon name="replyAll" size={15} /></button>
+            <button class="tb-btn" title={t("Forward (Ctrl+Shift+F)")} aria-label={t("Forward")} onclick={() => m && app.forward(m)}><Icon name="forward" size={15} /></button>
+            <span class="when" title={longDate(m.date)}>{shortDate(m.date)}</span>
+          </div>
+          {#if m.from}
+            {@const fake = misleadingName(m.from.name, m.from.address)}
+            {#if fake}
+              <div class="warn" role="alert"><Icon name="junk" size={13} /> {t("The name shows “{0}” but the real sender is {1}", fake, m.from.address)}</div>
+            {/if}
+          {/if}
+          <div class="body">
+            <MailBody html={m.html} text={m.text} inline={m.inline} source={{ account: m.account, folder: m.folder, uid: m.uid }} sender={m.from?.address ?? null} verified={m.senderVerified} />
+          </div>
+          {#if m.attachments.length}
+            <div class="attachments">
+              {#each m.attachments as a (a.index)}
+                <button class="att" title={t("Save {0}", safeName(a.name))} onclick={() => download(a.index)}>
+                  <Icon name="paperclip" size={15} />
+                  <span class="att-text"><span class="att-name">{safeName(a.name)}</span><span class="att-size">{fileSize(a.size)}</span></span>
+                  <Icon name="download" size={14} />
                 </button>
               {/each}
-            {/if}
-          </div>
-        {/if}
+            </div>
+          {/if}
+        </section>
 
-        {#if m.attachments.length}
-          <div class="attachments">
-            {#each m.attachments as a (a.index)}
-              <button class="att" title={t("Save {0}", safeName(a.name))} onclick={() => download(a.index)}>
-                <Icon name="paperclip" size={14} />
-                <span class="att-name">{safeName(a.name)}</span>
-                <span class="att-size">{fileSize(a.size)}</span>
-                <Icon name="download" size={14} />
-              </button>
-            {/each}
-          </div>
-        {/if}
-
-        <div class="body">
-          <MailBody html={m.html} text={m.text} inline={m.inline} source={{ account: m.account, folder: m.folder, uid: m.uid }} sender={m.from?.address ?? null} verified={m.senderVerified} />
+        <div class="card replybar">
+          <button class="reply-to" onclick={() => m && app.reply(m)}>{t("Reply to {0}", firstName || t("sender"))}</button>
+          <button class="tb-btn labeled" onclick={() => m && app.reply(m, true)}><Icon name="replyAll" size={14} /><span>{t("Reply All")}</span></button>
+          <button class="tb-btn labeled" onclick={() => m && app.forward(m)}><Icon name="forward" size={14} /><span>{t("Forward")}</span></button>
         </div>
       </article>
       {/key}
@@ -199,10 +185,15 @@
           <img src="/favicon.png" alt="" />
         </div>
         <p>{t("No message selected")}</p>
+        <p class="hint"><kbd>J</kbd> <kbd>K</kbd> {t("to move")} · <kbd>Ctrl K</kbd> {t("for every command")}</p>
       </div>
     {/if}
   </div>
 </section>
+
+{#if moveMenu && m}
+  <ContextMenu x={moveMenu.x} y={moveMenu.y} items={moveToItems(m.account, m.folder, (path) => m && app.moveToFolder(m, path))} onclose={() => (moveMenu = null)} />
+{/if}
 
 {#if exportMenu && (m || multi)}
   {@const items = multi
@@ -275,220 +266,241 @@
     border-radius: 4px;
     box-shadow: inset 0 0 0 0.5px var(--separator-strong);
   }
-  .thread {
-    margin: 0 0 14px;
-    border-radius: 10px;
-    background: var(--bg-input);
-    overflow: hidden;
-  }
-  .thread-head {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    width: 100%;
-    padding: 7px 12px;
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--text-2);
-    text-align: left;
-  }
-  .thread-item {
-    display: grid;
-    grid-template-columns: 140px 1fr auto;
-    gap: 10px;
-    width: 100%;
-    padding: 6px 12px;
-    font-size: 12.5px;
-    text-align: left;
-    border-top: 0.5px solid var(--separator);
-  }
-  .thread-item:hover {
-    background: var(--bg-hover);
-  }
-  .t-from {
-    font-weight: 600;
-    overflow: hidden;
-    white-space: nowrap;
-    text-overflow: ellipsis;
-  }
-  .t-subj {
-    color: var(--text-2);
-    overflow: hidden;
-    white-space: nowrap;
-    text-overflow: ellipsis;
-  }
-  .t-date {
-    color: var(--text-3);
-    font-size: 11.5px;
-  }
-  .tb-btn.edit {
-    color: var(--accent);
-  }
   .reader {
     display: flex;
     flex-direction: column;
     height: 100%;
-    min-width: 0;
-    background: var(--bg);
+    background: var(--island);
   }
   header {
-    height: 52px;
-    flex-shrink: 0;
     display: flex;
     align-items: center;
-    gap: 4px;
-    padding: 0 12px;
-    border-bottom: 0.5px solid var(--separator);
-  }
-  .group {
-    display: flex;
     gap: 2px;
+    padding: 10px 16px 6px;
   }
-  .sep {
-    width: 0.5px;
-    height: 18px;
-    background: var(--separator-strong);
-    margin: 0 6px;
+  .tb-btn {
+    height: 28px;
+  }
+  .tb-btn.labeled {
+    gap: 6px;
+    padding: 0 9px;
+    color: var(--text);
+  }
+  .tb-btn.labeled.on {
+    color: var(--accent-text);
   }
   .drag {
     flex: 1;
     align-self: stretch;
   }
   .flagged {
-    color: var(--flag) !important;
-  }
-  .ai-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 28px;
-    padding: 0 11px 0 9px;
-    border-radius: 14px;
-    font-weight: 500;
-    color: var(--text);
-    background: var(--bg-input);
-    box-shadow: inset 0 0 0 0.5px var(--separator-strong);
-  }
-  .ai-btn :global(svg) {
-    color: var(--ai-3);
-  }
-  .ai-btn.on {
-    color: #fff;
-    background: linear-gradient(110deg, var(--ai-1), var(--ai-2) 35%, var(--ai-3) 70%, var(--ai-4));
-    box-shadow: none;
-  }
-  .ai-btn.on :global(svg) {
-    color: #fff;
+    color: var(--flag);
   }
   .scroll {
     flex: 1;
     overflow-y: auto;
+    padding: 6px 32px 32px;
   }
   article {
-    max-width: 860px;
+    max-width: 820px;
     margin: 0 auto;
-    padding: 22px 28px 60px;
-  }
-  .head {
     display: flex;
-    gap: 12px;
-    padding-bottom: 16px;
-    border-bottom: 0.5px solid var(--separator);
+    flex-direction: column;
+    gap: 8px;
+  }
+  .subject {
+    margin: 6px 0 0;
+    font-size: 20px;
+    line-height: 28px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
     user-select: text;
     -webkit-user-select: text;
   }
-  .avatar {
-    width: 40px;
-    height: 40px;
+  .meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 12px;
+    font-size: 12px;
+    color: var(--text-2);
+  }
+  .acct {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--text);
+    font-weight: 500;
+  }
+  .mark {
+    width: 6px;
+    height: 6px;
     border-radius: 50%;
-    flex-shrink: 0;
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: 6px;
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+  .card {
+    border-radius: 12px;
+    background: var(--card);
+    box-shadow: var(--shadow-card);
+  }
+  .folded {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 16px;
+    text-align: left;
+    transition: background 0.12s;
+  }
+  .folded:hover {
+    background: var(--bg-selected-muted);
+  }
+  .fold-text {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .fold-text .name {
+    font-weight: 600;
+  }
+  .snippet {
+    color: var(--text-2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .when {
+    flex: none;
+    font-size: 12px;
+    color: var(--text-2);
+    font-variant-numeric: tabular-nums;
+  }
+  .chev {
+    display: flex;
+    color: var(--text-2);
+  }
+  .avatar {
+    flex: none;
     display: grid;
     place-items: center;
-    color: #fff;
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    background: var(--bg-selected-muted);
+    color: var(--text);
+    font-size: 11px;
     font-weight: 600;
-    font-size: 15px;
-    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.18), rgba(0, 0, 0, 0.08)) !important;
+  }
+  .open {
+    padding: 14px 16px 16px;
+  }
+  .head {
+    display: flex;
+    align-items: center;
+    gap: 4px;
   }
   .who {
     flex: 1;
     min-width: 0;
+    margin-left: 8px;
   }
-  .row1 {
-    display: flex;
-    align-items: baseline;
-    gap: 10px;
-  }
-  .name {
-    flex: 1;
-    font-weight: 700;
-    font-size: 14px;
-  }
-  .date {
-    font-size: 12px;
-    color: var(--text-2);
+  .who .name {
+    font-weight: 600;
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .addr {
-    font-size: 12px;
+    font-weight: 400;
     color: var(--text-2);
-    user-select: text;
-    -webkit-user-select: text;
-  }
-  .warn {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    margin-top: 4px;
-    padding: 2px 8px;
-    border-radius: 6px;
-    font-size: 11.5px;
-    color: var(--danger);
-    background: color-mix(in srgb, var(--danger) 12%, transparent);
-  }
-  .subject {
-    font-size: 13px;
-    font-weight: 500;
-    margin-top: 2px;
+    font-size: 12px;
   }
   .rcpt {
     font-size: 12px;
     color: var(--text-2);
-    margin-top: 3px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
-  .k {
-    color: var(--text-3);
+  .head .when {
+    margin-left: 6px;
+  }
+  .warn {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 12px 0 0 40px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--danger-soft);
+    color: var(--danger);
+    font-size: 12px;
+    font-weight: 500;
+  }
+  .body {
+    margin: 14px 0 0 40px;
   }
   .attachments {
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
-    padding: 14px 0 0;
+    margin: 16px 0 0 40px;
   }
   .att {
-    display: inline-flex;
+    display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 10px;
     max-width: 280px;
-    height: 30px;
-    padding: 0 10px;
-    border-radius: 8px;
-    background: var(--bg-input);
+    padding: 10px 12px;
+    border-radius: 12px;
+    box-shadow: var(--shadow-card);
     color: var(--text-2);
+    text-align: left;
   }
   .att:hover {
-    background: var(--bg-selected-muted);
+    background: var(--bg-hover);
+  }
+  .att-text {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
   }
   .att-name {
     color: var(--text);
+    font-weight: 500;
+    white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    white-space: nowrap;
   }
   .att-size {
-    font-size: 11px;
+    font-size: 12px;
   }
-  .body {
-    padding-top: 18px;
+  .replybar {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-top: 8px;
+    padding: 6px 8px 6px 6px;
+  }
+  .reply-to {
+    flex: 1;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 8px;
+    text-align: left;
+    color: var(--text-2);
+  }
+  .reply-to:hover {
+    background: var(--bg-hover);
   }
   .placeholder {
     height: 100%;
@@ -496,17 +508,21 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 14px;
-    color: var(--text-3);
-    font-size: 15px;
-  }
-  .crow img {
-    width: 72px;
-    height: 72px;
-    opacity: 0.25;
-    filter: grayscale(1);
+    gap: 12px;
+    color: var(--text-2);
+    font-size: 14px;
   }
   .placeholder p {
     margin: 0;
+  }
+  .placeholder .hint {
+    font-size: 12px;
+    color: var(--text-3);
+  }
+  .crow img {
+    width: 56px;
+    height: 56px;
+    opacity: 0.5;
+    filter: grayscale(1);
   }
 </style>

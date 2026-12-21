@@ -45,7 +45,7 @@
   .print-msg {
     color: #1d1d1f;
     background: #fff;
-    font: 13px/1.45 -apple-system, "Inter Variable", "Segoe UI", system-ui, sans-serif;
+    font: 13px/1.45 "Geist", -apple-system, "Segoe UI", system-ui, sans-serif;
   }
   .print-msg + :global(.print-msg) {
     break-before: page;

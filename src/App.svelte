@@ -6,6 +6,7 @@
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { app } from "#lib/state.svelte.js";
   import type { AttachmentRef } from "#lib/api.js";
+  import Rail from "#lib/components/Rail.svelte";
   import Sidebar from "#lib/components/Sidebar.svelte";
   import MessageList from "#lib/components/MessageList.svelte";
   import Reader from "#lib/components/Reader.svelte";
@@ -15,6 +16,7 @@
   import LinkConfirm from "#lib/components/LinkConfirm.svelte";
   import CalendarView from "#lib/components/CalendarView.svelte";
   import EventEditor from "#lib/components/EventEditor.svelte";
+  import CommandPalette from "#lib/components/CommandPalette.svelte";
   import { cal } from "#lib/calendar.svelte.js";
   import { t } from "#lib/i18n/index.js";
 
@@ -87,9 +89,10 @@
   }
 
   function onKey(e: KeyboardEvent) {
-    if (app.draft || app.settingsOpen || app.pendingLink || cal.editing) return;
+    if (app.draft || app.settingsOpen || app.pendingLink || cal.editing || app.paletteOpen) return;
     const mod = e.ctrlKey || e.metaKey;
     const k = e.key.toLowerCase();
+    if (mod && k === "k") { e.preventDefault(); app.openPalette(); return; }
     if (mod && k === "b") { e.preventDefault(); app.toggleSidebar(); return; }
     if (mod && k === "1") { e.preventDefault(); app.setMode("mail"); return; }
     if (mod && k === "2") { e.preventDefault(); app.setMode("calendar"); return; }
@@ -121,6 +124,7 @@
     else if (many && k === "l") app.pickedFlag("flagged", picked.some((x) => !x.flagged));
     else if ((k === "delete" || k === "backspace") && m) { e.preventDefault(); app.moveTo(m, "trash"); }
     else if (k === "e" && m) app.moveTo(m, "archive");
+    else if (k === "v" && m) { e.preventDefault(); app.openPalette("move"); }
     else if (k === "u" && m) app.toggleSeen(m);
     else if (k === "l" && m) app.toggleFlag(m);
   }
@@ -149,13 +153,15 @@
 
 <svelte:window onkeydown={onKey} />
 
+<!-- the rail on the window ground, then the panes as rounded "islands" -->
 <div class="window">
-  <div class="sidebar" class:mini={app.sidebar.mini}><Sidebar /></div>
+  <Rail />
+  {#if !app.sidebar.mini}<div class="sidebar"><Sidebar /></div>{/if}
   {#if app.mode === "calendar"}
-    <div class="reader mode-view"><CalendarView /></div>
+    <div class="island reader mode-view"><CalendarView /></div>
   {:else}
-    <div class="list mode-view"><MessageList bind:searchInput /></div>
-    <div class="reader mode-view"><Reader /></div>
+    <div class="island list mode-view"><MessageList bind:searchInput /></div>
+    <div class="island reader mode-view"><Reader /></div>
     {#if app.aiOpen}<AiPanel />{/if}
   {/if}
 </div>
@@ -164,6 +170,7 @@
 {#if app.settingsOpen}<Settings />{/if}
 {#if app.pendingLink}<LinkConfirm />{/if}
 {#if cal.editing}<EventEditor />{/if}
+{#if app.paletteOpen}<CommandPalette />{/if}
 
 {#if app.update}
   <div class="update" role="status">
@@ -186,50 +193,55 @@
 <style>
   .window {
     display: flex;
+    gap: 6px;
     height: 100vh;
     width: 100vw;
+    padding: 6px 6px 6px 0;
+    background: var(--chrome);
   }
   .sidebar {
-    width: 220px;
+    width: 232px;
     flex-shrink: 0;
-    overflow: hidden;
-    transition: width 0.18s ease;
   }
-  /* two classes: wins over the narrow-window width below */
-  .sidebar.mini {
-    width: 52px;
+  .island {
+    border-radius: 12px;
+    background: var(--island);
+    overflow: hidden;
   }
   .list {
-    width: 360px;
+    width: 440px;
     flex-shrink: 0;
   }
   .reader {
     flex: 1;
     min-width: 0;
   }
-  @media (max-width: 1100px) {
-    .sidebar { width: 190px; }
-    .list { width: 300px; }
+  @media (max-width: 1200px) {
+    .sidebar { width: 208px; }
+    .list { width: 372px; }
   }
+  /* a floating layer: raised surface, 16 px corners; errors keep the danger colour */
   .toast {
     position: fixed;
-    bottom: 20px;
+    bottom: 22px;
     left: 50%;
     transform: translateX(-50%);
     max-width: min(640px, 80vw);
-    padding: 9px 16px;
-    border-radius: 10px;
-    background: rgba(40, 40, 42, 0.92);
-    color: #fff;
-    font-size: 12.5px;
+    padding: 11px 16px;
+    border-radius: 16px;
+    background: var(--raised);
+    color: var(--text);
+    font-size: 13px;
     font-weight: 500;
-    box-shadow: 0 8px 30px rgba(0, 0, 0, 0.25);
+    box-shadow: var(--shadow-sheet);
     z-index: 100;
     white-space: pre-wrap;
     animation: up 0.2s ease-out;
   }
   .toast.error {
-    background: rgba(200, 40, 35, 0.94);
+    background: var(--danger-soft);
+    color: var(--danger);
+    box-shadow: var(--shadow-sheet), inset 0 0 0 1px color-mix(in oklch, var(--danger) 45%, transparent);
   }
   .update {
     position: fixed;
@@ -240,9 +252,9 @@
     flex-wrap: wrap;
     gap: 8px;
     justify-content: flex-end;
-    padding: 12px 14px;
-    border-radius: 12px;
-    background: var(--bg-elevated);
+    padding: 14px 16px;
+    border-radius: 16px;
+    background: var(--raised);
     box-shadow: var(--shadow-sheet);
     z-index: 90;
   }

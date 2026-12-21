@@ -257,13 +257,15 @@
 <div class="backdrop">
   <div class="sheet" role="dialog" aria-label={t("New message")}>
     <header>
-      <button class="send" aria-label={t("Send (Ctrl+Enter)")} title={t("Send (Ctrl+Enter)")} disabled={sending} onclick={send}>
-        {#if sending}<div class="spinner white"></div>{:else}<Icon name="sent" size={15} stroke={1.9} />{/if}
-      </button>
       <span class="title">{d.subject || t("New message")}</span>
       <span class="state">{savingDraft ? t("Saving…") : d.draftUid !== null && !dirty ? t("Draft saved") : ""}</span>
       <button class="tb-btn" title={t("Attach files (or drop them on the window)")} aria-label={t("Attach")} onclick={addFiles}><Icon name="paperclip" size={16} /></button>
       <button class="tb-btn" title={t("Save draft (Ctrl+S)")} aria-label={t("Save draft")} disabled={savingDraft} onclick={() => saveDraft()}><Icon name="drafts" size={16} /></button>
+      <button class="send" title={t("Send (Ctrl+Enter)")} disabled={sending} onclick={send}>
+        {#if sending}<div class="spinner white"></div>{:else}<Icon name="sent" size={14} stroke={1.9} />{/if}
+        <span>{t("Send")}</span>
+        <kbd>Ctrl ↵</kbd>
+      </button>
       <button class="tb-btn" aria-label={t("Close")} onclick={close}><Icon name="close" size={16} /></button>
     </header>
 
@@ -409,21 +411,33 @@
     padding: 0 8px 0 12px;
     border-bottom: 0.5px solid var(--separator);
   }
+  /* the one primary of the composer: inverted, with its shortcut */
   .send {
-    width: 30px;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
     height: 30px;
-    border-radius: 50%;
-    background: var(--accent);
-    color: #fff;
-    display: grid;
-    place-items: center;
+    padding: 0 8px 0 12px;
+    border-radius: 8px;
+    background: var(--primary);
+    color: var(--on-primary);
+    font-weight: 500;
+  }
+  .send:hover:not(:disabled) {
+    filter: brightness(1.08);
+  }
+  .send kbd {
+    border: 0;
+    color: inherit;
+    opacity: 0.6;
   }
   .send:disabled {
     opacity: 0.6;
   }
+  /* on the inverted primary: follows its text colour in both themes */
   .spinner.white {
-    border-color: rgba(255, 255, 255, 0.35);
-    border-top-color: #fff;
+    border-color: color-mix(in oklch, currentColor 35%, transparent);
+    border-top-color: currentColor;
   }
   .title {
     flex: 1;
