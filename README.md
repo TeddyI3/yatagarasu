@@ -8,7 +8,16 @@ The interface is in English and Italian, chosen from the system language.
 
 ## Install
 
-Download the latest version from [**Releases**](https://github.com/TeddyI3/yatagarasu/releases/latest). It needs
+The quickest way is the installer: it picks the right package for your distribution, checks it against the
+release's checksums and asks whether you want a shortcut in the application launcher, on the desktop, both or neither.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/TeddyI3/yatagarasu/master/install.sh | bash
+```
+
+Add `-s -- --uninstall` to remove it again (`bash -s -- --help` lists the options).
+
+Or download the latest version from [**Releases**](https://github.com/TeddyI3/yatagarasu/releases/latest). It needs
 64-bit Linux (x86_64): Ubuntu 22.04, Debian 12, Fedora 38, Mint 21 or newer.
 
 | Distribution | File | How to install it |

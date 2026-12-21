@@ -59,6 +59,8 @@ export interface Config {
   accounts: PublicAccount[];
   providers: AiProvider[];
   defaultProvider: string | null;
+  /** the only provider is the one added automatically at first launch: not shown as the user's choice */
+  aiAuto: boolean;
   aiStyle: string;
   notifications: boolean;
   sandboxAvailable: boolean;

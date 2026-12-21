@@ -17,6 +17,11 @@
     return app.view.kind === "folder" && app.view.account === account && app.view.path === path;
   }
 
+  // default AI provider, shown only if the user chose it (issue #4)
+  const aiName = $derived(
+    app.config?.aiAuto ? null : app.config?.providers.find((p) => p.id === app.config?.defaultProvider)?.name ?? null,
+  );
+
   // ---------- right-click menu: mark as read, colors ----------
   let menu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null);
   let colorInput = $state<HTMLInputElement>();
@@ -160,10 +165,12 @@
     <button class="tb-btn" title={t("Settings (Ctrl+,)")} aria-label={t("Settings")} onclick={() => (app.settingsOpen = true)}>
       <Icon name="gear" size={17} />
     </button>
-    <span class="provider" title={t("Default AI provider")}>
-      <Icon name="sparkles" size={13} />
-      {app.config?.providers.find((p) => p.id === app.config?.defaultProvider)?.name ?? t("No AI")}
-    </span>
+    {#if aiName}
+      <button class="provider" title={t("Default AI provider")} onclick={() => { app.settingsTab = "ai"; app.settingsOpen = true; }}>
+        <Icon name="sparkles" size={13} />
+        {aiName}
+      </button>
+    {/if}
   </div>
 </aside>
 
@@ -386,5 +393,17 @@
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
+    min-width: 0;
+    padding: 2px 6px;
+    border: none;
+    border-radius: 5px;
+    background: none;
+    font: inherit;
+    font-size: 11.5px;
+    cursor: default;
+  }
+  .provider:hover {
+    background: var(--bg-hover);
+    color: var(--text);
   }
 </style>

@@ -172,15 +172,22 @@ pub fn default_provider() -> Option<AiProvider> {
     PRESETS.iter().find(|p| (p.text_only || isolated) && installed(p.program)).map(provider_from)
 }
 
+/// The preset of the only provider, if it is still exactly as the first launch
+/// added it: the user never configured AI, so the interface does not show it
+/// as their choice (issue #4).
+pub fn auto_default(providers: &[AiProvider]) -> Option<&'static Preset> {
+    let [p] = providers else { return None };
+    let preset = PRESETS.iter().find(|pr| pr.id == p.id)?;
+    let auto = provider_from(preset);
+    (p.name == auto.name && p.command == auto.command && p.sandbox && p.allow.is_empty()).then_some(preset)
+}
+
 /// Earlier versions put Claude Code in the configuration at first launch even
 /// when it was not installed. A provider still exactly as it was added
 /// automatically, whose program is missing, is removed.
 pub fn drop_unused_default(providers: &mut Vec<AiProvider>, default: &mut Option<String>) -> bool {
-    let [p] = providers.as_slice() else { return false };
-    let Some(preset) = PRESETS.iter().find(|pr| pr.id == p.id) else { return false };
-    let auto = provider_from(preset);
-    let untouched = p.name == auto.name && p.command == auto.command && p.sandbox && p.allow.is_empty();
-    if !untouched || installed(preset.program) {
+    let Some(preset) = auto_default(providers) else { return false };
+    if installed(preset.program) {
         return false;
     }
     providers.clear();
@@ -737,6 +744,17 @@ mod tests {
         assert!(state.input("n", "x").await.is_err());
         execute(emit, &provider, "ping", rx, None).await.unwrap();
         assert!(quiet.lock().unwrap().iter().all(|(_, e)| !e));
+    }
+
+    #[test]
+    fn auto_default_is_only_the_untouched_preset() {
+        let auto = provider_from(&PRESETS[0]);
+        assert!(auto_default(std::slice::from_ref(&auto)).is_some());
+        let mut renamed = auto.clone();
+        renamed.name = "Mine".into();
+        assert!(auto_default(&[renamed]).is_none());
+        assert!(auto_default(&[auto.clone(), provider_from(&PRESETS[1])]).is_none());
+        assert!(auto_default(&[]).is_none());
     }
 
     #[test]

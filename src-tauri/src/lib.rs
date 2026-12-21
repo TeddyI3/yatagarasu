@@ -71,6 +71,8 @@ struct PublicConfig {
     accounts: Vec<PublicAccount>,
     providers: Vec<AiProvider>,
     default_provider: Option<String>,
+    /// the only provider is the one added automatically at first launch
+    ai_auto: bool,
     ai_style: String,
     notifications: bool,
     /// bubblewrap usable to isolate AI CLIs
@@ -104,6 +106,7 @@ fn public_config() -> PublicConfig {
                     account: Account { fallback_password: None, ..a },
                 })
                 .collect(),
+            ai_auto: ai::auto_default(&cfg.providers).is_some(),
             providers: cfg.providers,
             default_provider: cfg.default_provider,
             ai_style: cfg.ai_style,

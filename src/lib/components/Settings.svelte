@@ -11,7 +11,8 @@
   import { t } from "#lib/i18n/index.js";
 
   const firstRun = !app.accounts.some((a) => a.hasSecret);
-  let tab = $state<"account" | "ai" | "general">("account");
+  let tab = $state(untrack(() => app.settingsTab));
+  app.settingsTab = "account";
 
   // ---------- account ----------
   const blank = (): Account => ({

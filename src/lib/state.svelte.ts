@@ -124,6 +124,8 @@ class AppState {
   searchingServer = $state(false);
   draft = $state<Draft | null>(null);
   settingsOpen = $state(false);
+  /** tab shown when Settings opens */
+  settingsTab = $state<"account" | "ai" | "general">("account");
   aiOpen = $state(false);
   /** mail or calendar (remembered between launches) */
   mode = $state<"mail" | "calendar">(localStorage.getItem("mode") === "calendar" ? "calendar" : "mail");
