@@ -17,7 +17,7 @@
 
 <style>
   a {
-    color: var(--accent);
+    color: var(--accent-text);
     text-decoration: none;
     overflow-wrap: anywhere;
     cursor: pointer;

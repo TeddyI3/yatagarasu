@@ -49,7 +49,7 @@ export function pickedMenuItems(): MenuItem[] {
       : { label: t("Unflag"), icon: "flag", hint: "L", action: () => app.pickedFlag("flagged", false) },
     "sep",
   ];
-  if (role !== "archive" && role !== "all") items.push({ label: t("Archive"), icon: "archive", hint: "E", action: () => app.pickedMoveTo("archive") });
+  if (role !== "archive" && role !== "all") items.push({ label: t("verb|Archive"), icon: "archive", hint: "E", action: () => app.pickedMoveTo("archive") });
   if (role !== "junk") items.push({ label: t("Move to Junk"), icon: "junk", action: () => app.pickedMoveTo("junk") });
   const targets = account ? moveToItems(account, folders.size === 1 ? list[0].folder : null, (path) => app.pickedMoveToFolder(account, path)) : [];
   items.push({

@@ -1,9 +1,13 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import { app } from "#lib/state.svelte.js";
   import { errorText } from "#lib/api.js";
+  import { asksToSignIn } from "#lib/aistate.js";
   import { prompts, streamAi, type AiStream } from "#lib/ai.js";
   import { confirmNoSecrets } from "#lib/secrets.js";
+  import { press } from "#lib/keys.js";
   import Icon from "./Icon.svelte";
+  import AiSetup from "./AiSetup.svelte";
   import { t } from "#lib/i18n/index.js";
 
   interface Entry {
@@ -13,18 +17,35 @@
     text: string;
     streaming?: boolean;
     error?: string;
+    /** the program wants a sign-in: done in the settings, inside its isolation */
+    signIn?: boolean;
+    stopped?: boolean;
     replyDraft?: boolean;
+    /** request sent, to try again */
+    prompt?: string;
   }
 
   let entries = $state<Entry[]>([]);
   let input = $state("");
-  let providerId = $state<string | null>(app.config?.defaultProvider ?? null);
+  /** provider chosen here; null = the default one, also when it changes in the settings */
+  let chosen = $state<string | null>(null);
+  let providers = $derived(app.config?.providers ?? []);
+  let report = $derived(app.aiReport(chosen));
+  onMount(() => {
+    app.checkAi();
+    // opened with the keyboard: ready to type
+    if (!("pointer" in document.documentElement.dataset)) field?.focus();
+  });
+  const usable = (id: string) => (app.aiStatus?.find((s) => s.id === id)?.state ?? "available") === "available";
+  let field = $state<HTMLTextAreaElement>();
   let current: AiStream | null = null;
   let busy = $state(false);
   let scroller = $state<HTMLElement>();
   let seq = 0;
 
-  let m = $derived(app.message);
+  let m = $derived(app.multi ? null : app.current);
+  /** a message is selected but its text is not here yet */
+  let loading = $derived(app.loadingMessage && !!app.target && !m);
   let me = $derived.by(() => {
     const a = app.account(m?.account ?? app.activeAccount);
     return a?.name || a?.email || "";
@@ -55,20 +76,31 @@
   async function run(prompt: string, label: string, userText: string | null, replyDraft = false) {
     if (busy) return;
     if (userText) entries.push({ id: seq++, kind: "user", text: userText });
-    entries.push({ id: seq++, kind: "ai", label, text: "", streaming: true, replyDraft });
-    const entry = entries[entries.length - 1];
+    entries.push({ id: seq++, kind: "ai", label, text: "", replyDraft, prompt });
+    await stream(entries[entries.length - 1]);
+  }
+
+  /** Sends the request of an entry, the first time or again after an error. */
+  async function stream(entry: Entry) {
+    if (busy) return;
+    Object.assign(entry, { text: "", error: undefined, signIn: false, stopped: false, streaming: true });
     busy = true;
     scrollDown();
-    current = streamAi(prompt, providerId, (chunk) => {
+    current = streamAi(entry.prompt!, report.provider?.id ?? null, (chunk) => {
       entry.text += chunk;
       scrollDown();
     });
     try {
       await current.done;
     } catch (e) {
-      entry.error = errorText(e);
-      if (/log ?in|login|authenticat|not logged|accedi|sign in|api key|unauthori[sz]ed|401/i.test(entry.error))
-        entry.error += "\n\n" + t("The CLI is asking to sign in: open Settings → Intelligence and press “Test” on this provider to sign in inside the sandbox.");
+      const text = errorText(e);
+      if (text === t("Cancelled")) entry.stopped = true;
+      else {
+        entry.error = text;
+        entry.signIn = asksToSignIn(text);
+        // a program that is gone: the panel says so by itself
+        app.checkAi();
+      }
     } finally {
       entry.text = entry.text.trim();
       entry.streaming = false;
@@ -80,25 +112,35 @@
   function history() {
     const out: { q: string; a: string }[] = [];
     for (let i = 0; i < entries.length - 1; i++) {
-      if (entries[i].kind === "user" && entries[i + 1].kind === "ai" && !entries[i + 1].error)
+      if (entries[i].kind === "user" && entries[i + 1].kind === "ai" && entries[i + 1].text && !entries[i + 1].error)
         out.push({ q: entries[i].text, a: entries[i + 1].text });
     }
     return out.slice(-6);
   }
 
+  /** what is typed below says how to reply */
+  function draftReply() {
+    const how = input.trim();
+    input = "";
+    run(prompts.reply(m!, me, how), t("Draft reply"), how || null, true);
+  }
+
   function send() {
     const q = input.trim();
-    if (!q || busy) return;
+    if (!q || busy || loading) return;
     input = "";
     if (m) run(prompts.ask(m, q, history()), t("Answer"), q);
     else run(prompts.compose(q, me, "", null), t("Draft"), q, false);
   }
 
-  function useAsReply(text: string) {
-    if (!m) return;
-    if (!confirmNoSecrets(text, t("the AI-generated draft"))) return;
-    app.reply(m);
+  async function useAsReply(text: string) {
+    const to = m;
+    if (!to || !(await confirmNoSecrets(text, t("the AI-generated draft")))) return;
+    app.reply(to);
     if (app.draft) app.draft.body = text + app.draft.body;
+  }
+  async function openDraft(text: string) {
+    if (await confirmNoSecrets(text, t("the AI-generated draft"))) app.compose({ body: text });
   }
 
   function copy(text: string) {
@@ -107,29 +149,36 @@
   }
 </script>
 
-<aside class="panel">
+<aside class="panel" aria-label={t("Assistant")}>
   <div class="top">
     <span class="title ai-gradient-text">{t("Assistant")}</span>
-    <select class="provider" bind:value={providerId} title={t("AI provider")}>
-      {#each app.config?.providers ?? [] as p (p.id)}
-        <option value={p.id}>{p.name}</option>
-      {/each}
-    </select>
+    {#if providers.length > 1}
+      <select class="provider" value={report.provider?.id} onchange={(e) => (chosen = e.currentTarget.value)} title={t("AI provider")} aria-label={t("AI provider")}>
+        {#each providers as p (p.id)}
+          <option value={p.id}>{usable(p.id) ? p.name : t("{0} (not available)", p.name)}</option>
+        {/each}
+      </select>
+    {:else if report.provider}
+      <span class="only" title={t("AI provider")}>{report.provider.name}</span>
+    {/if}
     <button class="tb-btn" aria-label={t("Close assistant")} onclick={() => (app.aiOpen = false)}>
       <Icon name="close" size={15} />
     </button>
   </div>
 
-  <div class="scroll" bind:this={scroller}>
-    {#if m}
+  {#if report.state !== "available"}
+    <div class="scroll"><AiSetup {report} /></div>
+  {:else}
+  <div class="scroll" bind:this={scroller} role="log" aria-label={t("Conversation with the assistant")}>
+    {#if m || loading}
       <div class="chips">
-        <button class="chip" disabled={busy} onclick={() => run(prompts.summarize(m!), t("Summary"), null)}>
+        <button class="chip" disabled={busy || !m} onclick={() => run(prompts.summarize(m!), t("Summary"), null)}>
           <Icon name="sparkles" size={13} /> {t("Summarize")}
         </button>
-        <button class="chip" disabled={busy} onclick={() => run(prompts.reply(m!, me, input), t("Draft reply"), input.trim() || null, true)}>
+        <button class="chip" disabled={busy || !m} onclick={draftReply}>
           <Icon name="reply" size={13} /> {t("Draft reply")}
         </button>
-        <button class="chip" disabled={busy} onclick={() => run(prompts.ask(m!, t("What am I asked to do, and by when? List the actions."), []), t("Actions"), null)}>
+        <button class="chip" disabled={busy || !m} onclick={() => run(prompts.ask(m!, t("What am I asked to do, and by when? List the actions."), []), t("Actions"), null)}>
           <Icon name="check" size={13} /> {t("What do I need to do?")}
         </button>
       </div>
@@ -141,22 +190,32 @@
       {#if e.kind === "user"}
         <div class="bubble user">{e.text}</div>
       {:else}
-        <div class="card" class:streaming={e.streaming}>
+        <div class="card" class:streaming={e.streaming} aria-busy={e.streaming}>
           <div class="card-head">
             <Icon name="sparkles" size={12} />
             <span>{e.label}</span>
             {#if e.streaming}<div class="spinner small"></div>{/if}
           </div>
           {#if e.text}<div class="text">{e.text}</div>{/if}
-          {#if e.error}<div class="error">{e.error}</div>{/if}
-          {#if !e.streaming && e.text}
+          {#if e.error}
+            <div class="error">{e.error}</div>
+            {#if e.signIn}<p class="hint">{t("The program wants you to sign in. In the settings press “Test” on this provider: the sign-in happens there, inside its isolation.")}</p>{/if}
+          {:else if e.stopped}
+            <p class="hint">{t("Stopped")}</p>
+          {/if}
+          {#if !e.streaming && (e.error || e.stopped)}
+            <div class="actions">
+              <button class="btn small" disabled={busy} onclick={() => stream(e)}><Icon name="refresh" size={13} /> {t("Try again")}</button>
+              {#if e.error}<button class="btn small" onclick={() => app.openAiSettings()}>{t("AI settings")}</button>{/if}
+            </div>
+          {:else if !e.streaming && e.text}
             <div class="actions">
               {#if e.replyDraft && m}
                 <button class="btn primary small" onclick={() => useAsReply(e.text)}>
                   <Icon name="reply" size={13} /> {t("Use as reply")}
                 </button>
               {:else if !m}
-                <button class="btn primary small" onclick={() => confirmNoSecrets(e.text, t("the AI-generated draft")) && app.compose({ body: e.text })}>
+                <button class="btn primary small" onclick={() => openDraft(e.text)}>
                   <Icon name="compose" size={13} /> {t("Open in the composer")}
                 </button>
               {/if}
@@ -176,11 +235,15 @@
     }}
   >
     <textarea
+      bind:this={field}
       rows="1"
-      placeholder={m ? t("Ask something about this email…") : t("Describe the email to write…")}
+      placeholder={m || loading ? t("Ask something about this email…") : t("Describe the email to write…")}
+      aria-label={m || loading ? t("Ask something about this email…") : t("Describe the email to write…")}
       bind:value={input}
       onkeydown={(e) => {
-        if (e.key === "Enter" && !e.shiftKey) {
+        // back to the list and its keys
+        if (e.key === "Escape" && press(e)) e.currentTarget.blur();
+        if (e.key === "Enter" && !e.shiftKey && press(e)) {
           e.preventDefault();
           send();
         }
@@ -191,11 +254,12 @@
         <Icon name="stop" size={12} fill />
       </button>
     {:else}
-      <button type="submit" class="send" aria-label={t("Send")} disabled={!input.trim()}>
+      <button type="submit" class="send" aria-label={t("Send")} disabled={!input.trim() || loading}>
         <Icon name="arrowUp" size={15} stroke={2.2} />
       </button>
     {/if}
   </form>
+  {/if}
 </aside>
 
 <style>
@@ -225,13 +289,20 @@
   }
   .provider {
     height: 24px;
-    max-width: 140px;
+    max-width: 210px;
     border-radius: 6px;
     border: 0;
     background: var(--bg-input);
     padding: 0 6px;
     font-size: 12px;
-    outline: none;
+  }
+  .only {
+    max-width: 140px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12px;
+    color: var(--text-2);
   }
   .scroll {
     flex: 1;
@@ -261,7 +332,7 @@
     font-size: 12px;
     font-weight: 500;
     background: var(--bg-elevated);
-    box-shadow: 0 0 0 0.5px var(--separator-strong), 0 1px 2px rgba(0, 0, 0, 0.05);
+    box-shadow: inset 0 0 0 1px var(--separator-strong);
   }
   .chip :global(svg) {
     color: var(--ai-3);
@@ -276,7 +347,7 @@
     align-self: flex-end;
     max-width: 85%;
     background: var(--accent);
-    color: #fff;
+    color: var(--accent-fg);
     padding: 7px 12px;
     border-radius: 16px 16px 4px 16px;
     font-size: 13px;
@@ -288,7 +359,7 @@
     background: var(--bg-elevated);
     border-radius: 12px;
     padding: 10px 12px 12px;
-    box-shadow: 0 0 0 0.5px var(--separator), 0 1px 3px rgba(0, 0, 0, 0.06);
+    box-shadow: var(--shadow-card);
     position: relative;
   }
   .card.streaming::before {
@@ -319,11 +390,9 @@
     display: flex;
     align-items: center;
     gap: 5px;
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 600;
     color: var(--text-2);
-    text-transform: uppercase;
-    letter-spacing: 0.03em;
     margin-bottom: 6px;
   }
   .card-head :global(svg) {
@@ -347,7 +416,7 @@
     color: var(--danger);
     font-size: 12px;
     white-space: pre-wrap;
-    font-family: ui-monospace, "JetBrains Mono", monospace;
+    font-family: var(--font-mono);
     margin-top: 4px;
     user-select: text;
     -webkit-user-select: text;
@@ -391,10 +460,11 @@
     display: grid;
     place-items: center;
     background: var(--accent);
-    color: #fff;
+    color: var(--accent-fg);
   }
   .send:disabled {
     background: var(--separator-strong);
+    color: var(--text-2);
   }
   .send.stop {
     background: var(--text);

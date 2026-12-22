@@ -2,6 +2,7 @@
 // It catches exfiltration through prompt injection: a draft that contains keys
 // or tokens must not leave without an explicit confirmation.
 
+import { app } from "./state.svelte.js";
 import { t } from "./i18n";
 
 const patterns: { label: string; re: RegExp }[] = [
@@ -22,14 +23,13 @@ export function findSecrets(text: string): string[] {
 }
 
 /** true if it is fine to go on (no secrets, or the user confirms). */
-export function confirmNoSecrets(text: string, context: string): boolean {
+export async function confirmNoSecrets(text: string, context: string): Promise<boolean> {
   const found = findSecrets(text);
   if (!found.length) return true;
-  return confirm(
-    t(
-      "Warning: {0} seems to contain {1}.\n\nIt could be an attempt to steal data through a hostile email (prompt injection). Check the text before continuing.\n\nContinue anyway?",
-      context,
-      found.join(", "),
-    ),
-  );
+  return app.ask({
+    title: t("Warning: {0} seems to contain {1}.", context, found.join(", ")),
+    text: t("It could be an attempt to steal data through a hostile email (prompt injection). Check the text before continuing."),
+    ok: t("Continue anyway"),
+    danger: true,
+  });
 }

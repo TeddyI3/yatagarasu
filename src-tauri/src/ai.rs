@@ -77,7 +77,7 @@ pub const PRESETS: &[Preset] = &[
         name: "Codex",
         program: "codex",
         command: "codex exec --ephemeral --skip-git-repo-check --sandbox read-only --color never -",
-        note: "OpenAI · agentic, uses the `codex login` sign-in",
+        note: "OpenAI · agentic, uses the sign-in of “codex login”",
         text_only: false,
     },
     Preset {
@@ -138,6 +138,57 @@ pub fn presets() -> Vec<PresetInfo> {
         .collect()
 }
 
+/// What a provider can do now, told without running it.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Readiness {
+    Available,
+    /// to put right in the settings: no command, or a folder that is not there
+    Incomplete,
+    /// the settings are fine: the program or the isolation is missing
+    Unavailable,
+}
+
+#[derive(Serialize)]
+pub struct ProviderStatus {
+    pub id: String,
+    pub state: Readiness,
+    /// what is wrong, for the user (`None` if available)
+    pub problem: Option<String>,
+}
+
+pub fn status(p: &AiProvider) -> ProviderStatus {
+    let (state, problem) = match check(p) {
+        Ok(()) => (Readiness::Available, None),
+        Err((state, problem)) => (state, Some(problem)),
+    };
+    ProviderStatus { id: p.id.clone(), state, problem }
+}
+
+/// The checks of `build_command_opts`, in the same order. Nothing is started
+/// and no folder is created.
+fn check(p: &AiProvider) -> Result<(), (Readiness, String)> {
+    use Readiness::{Incomplete, Unavailable};
+    let argv = shell_words::split(&p.command).map_err(|e| (Incomplete, tr!("Invalid command: {0}", e)))?;
+    let program = argv.first().filter(|p| !p.is_empty()).ok_or_else(|| (Incomplete, tr!("Empty command")))?;
+    let isolated = p.sandbox && cfg!(target_os = "linux");
+    if isolated && !crate::sandbox::available() {
+        return Err((Unavailable, no_bubblewrap()));
+    }
+    // on Windows the search follows other rules (PATHEXT): not judged here
+    if !cfg!(windows) && !installed(program) {
+        return Err((Unavailable, tr!("Program “{0}” not found", program)));
+    }
+    if isolated {
+        crate::sandbox::check_allowed(&p.allow).map_err(|e| (Incomplete, e))?;
+    }
+    Ok(())
+}
+
+fn no_bubblewrap() -> String {
+    tr!("Isolation requested but bubblewrap is not available: install the “bubblewrap” package or turn off isolation for this provider in the settings")
+}
+
 /// Preset commands of earlier versions, updated automatically: they saved the
 /// conversation (and so the text of the emails) to disk.
 const LEGACY_COMMANDS: &[(&str, &str)] = &[
@@ -173,9 +224,8 @@ pub fn default_provider() -> Option<AiProvider> {
 }
 
 /// The preset of the only provider, if it is still exactly as the first launch
-/// added it: the user never configured AI, so the interface does not show it
-/// as their choice (issue #4).
-pub fn auto_default(providers: &[AiProvider]) -> Option<&'static Preset> {
+/// added it: the user never configured AI (issue #4).
+fn auto_default(providers: &[AiProvider]) -> Option<&'static Preset> {
     let [p] = providers else { return None };
     let preset = PRESETS.iter().find(|pr| pr.id == p.id)?;
     let auto = provider_from(preset);
@@ -386,9 +436,7 @@ pub fn build_command_opts(
     let path = augmented_path();
     let mut cmd = match iso {
         Isolation::Sandbox(extra) if cfg!(target_os = "linux") => {
-            let bw = crate::sandbox::bwrap().ok_or_else(|| {
-                tr!("Isolation requested but bubblewrap is not available: install the “bubblewrap” package or turn off isolation for this provider in the settings")
-            })?;
+            let bw = crate::sandbox::bwrap().ok_or_else(no_bubblewrap)?;
             let plan = crate::sandbox::plan(program, &path, extra)?;
             crate::sandbox::wrap(bw, &plan, &args, workdir.path(), &path, tty && !via_stdin)
         }
@@ -738,6 +786,47 @@ mod tests {
         assert!(state.input("n", "x").await.is_err());
         execute(emit, &provider, "ping", rx, None).await.unwrap();
         assert!(quiet.lock().unwrap().iter().all(|(_, e)| !e));
+    }
+
+    #[test]
+    fn status_says_what_is_missing() {
+        let of = |command: &str, sandbox: bool, allow: &[&str]| {
+            let s = status(&AiProvider { id: "x".into(), name: "x".into(), command: command.into(), sandbox, allow: allow.iter().map(|a| a.to_string()).collect() });
+            (s.state, s.problem.unwrap_or_default())
+        };
+        assert_eq!(of("sh -c true", false, &[]), (Readiness::Available, String::new()));
+        for nothing in ["", "   ", "\"\" -p", "tool \"not closed"] {
+            let (state, problem) = of(nothing, false, &[]);
+            assert_eq!(state, Readiness::Incomplete, "{nothing}");
+            assert!(!problem.is_empty(), "{nothing}");
+        }
+        for gone in ["yata-no-such-program -p", "/usr/bin/yata-no-such-program", "/usr/bin"] {
+            let (state, problem) = of(gone, false, &[]);
+            assert_eq!(state, Readiness::Unavailable, "{gone}");
+            assert!(problem.contains(gone.split(' ').next().unwrap()), "{problem}");
+        }
+        if crate::sandbox::available() {
+            assert_eq!(of("sh", true, &["/usr/share"]).0, Readiness::Available);
+            let (state, problem) = of("sh", true, &["/yata/no/such/folder"]);
+            assert_eq!(state, Readiness::Incomplete);
+            assert!(problem.contains("/yata/no/such/folder"), "{problem}");
+            // a folder that is not used does not matter
+            assert_eq!(of("sh", false, &["/yata/no/such/folder"]).0, Readiness::Available);
+        }
+    }
+
+    /// The status and the start agree: what is called available can be built,
+    /// and the rest fails for the reason given.
+    #[test]
+    fn status_and_start_agree() {
+        if !crate::sandbox::available() {
+            return;
+        }
+        for (command, allow) in [("sh -c true", vec![]), ("", vec![]), ("yata-no-such-program", vec![]), ("sh", vec!["/yata/no/such/folder".to_string()])] {
+            let p = AiProvider { id: "x".into(), name: "x".into(), command: command.into(), sandbox: true, allow };
+            let built = build_command(&p.command, "hi", Isolation::Sandbox(&p.allow));
+            assert_eq!(status(&p).problem, built.err(), "{command}");
+        }
     }
 
     #[test]

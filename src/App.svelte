@@ -17,10 +17,12 @@
   import CalendarView from "#lib/components/CalendarView.svelte";
   import EventEditor from "#lib/components/EventEditor.svelte";
   import CommandPalette from "#lib/components/CommandPalette.svelte";
+  import Confirm from "#lib/components/Confirm.svelte";
+  import Icon from "#lib/components/Icon.svelte";
   import { cal } from "#lib/calendar.svelte.js";
+  import { offButtons } from "#lib/dialog.js";
+  import { press, watchKeys } from "#lib/keys.js";
   import { t } from "#lib/i18n/index.js";
-
-  let searchInput = $state<HTMLInputElement>();
 
   // native title bar: "Inbox — 3 unread · Yatagarasu"
   $effect(() => {
@@ -34,6 +36,7 @@
     getCurrentWindow().setTitle(title).catch(() => {});
   });
 
+  onMount(watchKeys);
   onMount(() => {
     app.init().catch((e) => app.notify(String(e), "error"));
     // links clicked in emails: they arrive from on_new_window (Rust)
@@ -88,25 +91,34 @@
     return el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable;
   }
 
+  /** a window is open over the app */
+  let covered = $derived(!!(app.draft || app.settingsOpen || app.pendingLink || cal.editing || app.paletteOpen || app.question));
+
   function onKey(e: KeyboardEvent) {
-    if (app.draft || app.settingsOpen || app.pendingLink || cal.editing || app.paletteOpen) return;
-    const mod = e.ctrlKey || e.metaKey;
+    // the window in front has its own keys; and so has a control that used this one
+    if (e.defaultPrevented || covered) return;
+    // Alt, Super and what is pressed with them belong to the window manager
+    const how = press(e);
+    if (!how) return;
+    const mod = how === "command";
     const k = e.key.toLowerCase();
+    if (!mod && k.length === 1 && k !== " " && !app.letters) return;
     if (mod && k === "k") { e.preventDefault(); app.openPalette(); return; }
     if (mod && k === "b") { e.preventDefault(); app.toggleSidebar(); return; }
     if (mod && k === "1") { e.preventDefault(); app.setMode("mail"); return; }
     if (mod && k === "2") { e.preventDefault(); app.setMode("calendar"); return; }
     if (app.mode === "calendar") return onCalendarKey(e, mod, k);
     // with a multi-selection the open message is hidden: no reply/forward,
-    // and Delete, E, U and L act on all the selected messages
+    // and Delete, E, U and L act on all the selected messages. Otherwise they act
+    // on the selected message, even if the reader is still loading it.
     const many = app.multi;
-    const m = many ? null : app.message;
+    const m = app.target;
     const picked = app.pickedMessages;
     if (mod && k === "n") { e.preventDefault(); app.compose(); }
-    else if (mod && e.shiftKey && k === "r") { e.preventDefault(); if (m) app.reply(m, true); }
-    else if (mod && k === "r") { e.preventDefault(); if (m) app.reply(m); }
-    else if (mod && e.shiftKey && k === "f") { e.preventDefault(); if (m) app.forward(m); }
-    else if (mod && k === "f") { e.preventDefault(); searchInput?.focus(); }
+    else if (mod && e.shiftKey && k === "r") { e.preventDefault(); app.withFull(m, (x) => app.reply(x, true)); }
+    else if (mod && k === "r") { e.preventDefault(); app.withFull(m, (x) => app.reply(x)); }
+    else if (mod && e.shiftKey && k === "f") { e.preventDefault(); app.withFull(m, (x) => app.forward(x)); }
+    else if (mod && k === "f") { e.preventDefault(); app.focusSearch(); }
     else if (mod && k === "j") { e.preventDefault(); app.aiOpen = !app.aiOpen; }
     else if (mod && k === "p") { e.preventDefault(); if (many) app.exportPdf(picked); else if (m) app.exportPdf([m]); }
     else if (mod && k === ",") { e.preventDefault(); app.settingsOpen = true; }
@@ -114,8 +126,15 @@
     else if (mod && k === "a") { e.preventDefault(); app.pickAll(); }
     else if (mod) return;
     else if (k === "escape" && app.picked.length) { e.preventDefault(); app.clearPicked(); }
+    // reads on, from the row of the open message too; on any other button Space is the button's
+    else if (k === " " && app.message && !many && !(e.target as Element).closest("button:not([aria-selected='true']), a")) { e.preventDefault(); app.scrollMessage(e.shiftKey ? -1 : 1); }
     else if (e.shiftKey && (k === "arrowdown" || k === "j")) { e.preventDefault(); app.pickStep(1); }
     else if (e.shiftKey && (k === "arrowup" || k === "k")) { e.preventDefault(); app.pickStep(-1); }
+    else if (k === "home" || k === "end") {
+      const list = app.visibleMessages;
+      const to = k === "home" ? list[0] : list[list.length - 1];
+      if (to) { e.preventDefault(); app.clearPicked(); app.select(to); }
+    }
     else if (k === "arrowdown" || k === "j") { e.preventDefault(); app.clearPicked(); app.selectRelative(1); }
     else if (k === "arrowup" || k === "k") { e.preventDefault(); app.clearPicked(); app.selectRelative(-1); }
     else if (many && (k === "delete" || k === "backspace")) { e.preventDefault(); app.pickedMoveTo("trash"); }
@@ -143,25 +162,31 @@
     else if (k === "d" || k === "g") cal.setView("day");
     else if (k === "w" || k === "s") cal.setView("week");
     else if (k === "m") cal.setView("month");
-    else if (k === "enter" && sel && !cal.calendar(sel.calendar)?.readOnly) cal.edit(sel);
-    else if ((k === "delete" || k === "backspace") && sel && !sel.recurring && !cal.calendar(sel.calendar)?.readOnly) {
+    // on a button Enter is the button's. preventDefault, or this same key press
+    // would also submit the form that opens, saving the event before it is seen
+    else if (k === "enter" && sel && cal.canEdit(sel) && !(e.target as Element).closest("button, a")) {
       e.preventDefault();
-      cal.remove(sel, false);
+      cal.edit(sel);
+    } else if ((k === "delete" || k === "backspace") && sel && cal.canEdit(sel)) {
+      e.preventDefault();
+      if (sel.recurring) cal.choosing = true;
+      else cal.askRemove(sel);
     }
   }
 </script>
 
-<svelte:window onkeydown={onKey} />
+<svelte:window onkeydown={onKey} bind:innerWidth={app.width} />
 
 <!-- the rail on the window ground, then the panes as rounded "islands" -->
-<div class="window">
+<div class="window" class:with-ai={app.aiOpen}>
   <Rail />
-  {#if !app.sidebar.mini}<div class="sidebar"><Sidebar /></div>{/if}
+  {#if app.sidebarShown}<div class="sidebar"><Sidebar /></div>{/if}
   {#if app.mode === "calendar"}
-    <div class="island reader mode-view"><CalendarView /></div>
+    <main class="island reader mode-view"><CalendarView /></main>
   {:else}
-    <div class="island list mode-view"><MessageList bind:searchInput /></div>
-    <div class="island reader mode-view"><Reader /></div>
+    <!-- hidden, not removed: it keeps its place in the list -->
+    <div class="island list mode-view" class:away={!app.listShown}><MessageList /></div>
+    <main class="island reader mode-view"><Reader /></main>
     {#if app.aiOpen}<AiPanel />{/if}
   {/if}
 </div>
@@ -172,7 +197,8 @@
 {#if cal.editing}<EventEditor />{/if}
 {#if app.paletteOpen}<CommandPalette />{/if}
 
-{#if app.update}
+<!-- not over a window: it would cover its buttons, out of reach of the keyboard. In the settings it is in their page -->
+{#if app.update && !covered}
   <div class="update" role="status">
     <div class="update-text">
       <b>{t("Yatagarasu {0} is available", app.update.version)}</b>
@@ -186,9 +212,29 @@
   </div>
 {/if}
 
-{#if app.toast}
-  <div class="toast" class:error={app.toast.kind === "error"} role="status">{app.toast.text}</div>
-{/if}
+{#if app.question}{#key app.question}<Confirm />{/key}{/if}
+
+<!-- both regions are always there: a screen reader reads what appears inside them -->
+{#each ["status", "alert"] as const as role (role)}
+  <div {role} aria-live={role === "alert" ? "assertive" : "polite"}>
+    {#if app.toast && (app.toast.kind === "error") === (role === "alert")}
+      <!-- stays while the pointer or the focus is on it: errors can be long -->
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        use:offButtons
+        class="toast"
+        class:error={role === "alert"}
+        onpointerenter={() => app.holdToast(true)}
+        onpointerleave={() => app.holdToast(false)}
+        onfocusin={() => app.holdToast(true)}
+        onfocusout={() => app.holdToast(false)}
+      >
+        <span>{app.toast.text}</span>
+        <button aria-label={t("Close")} onclick={() => (app.toast = null)}><Icon name="close" size={13} /></button>
+      </div>
+    {/if}
+  </div>
+{/each}
 
 <style>
   .window {
@@ -216,9 +262,25 @@
     flex: 1;
     min-width: 0;
   }
+  .away {
+    display: none;
+  }
+  /* Room for the message, down to the smallest window (940 px). With the
+     assistant open it never has less than 480 px: the sidebar (under 1520),
+     then the list (under 1200), make way: app.sidebarShown and app.listShown. */
+  @media (max-width: 1659px) {
+    .with-ai .list { width: 340px; }
+  }
+  @media (max-width: 1279px) {
+    .with-ai .list { width: 300px; }
+  }
   @media (max-width: 1200px) {
     .sidebar { width: 208px; }
-    .list { width: 372px; }
+    .list { width: 360px; }
+  }
+  @media (max-width: 1040px) {
+    .sidebar { width: 188px; }
+    .list { width: 300px; }
   }
   /* a floating layer: raised surface, 16 px corners; errors keep the danger colour */
   .toast {
@@ -227,7 +289,10 @@
     left: 50%;
     transform: translateX(-50%);
     max-width: min(640px, 80vw);
-    padding: 11px 16px;
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 11px 10px 11px 16px;
     border-radius: 16px;
     background: var(--raised);
     color: var(--text);
@@ -238,8 +303,29 @@
     white-space: pre-wrap;
     animation: up 0.2s ease-out;
   }
+  .toast span {
+    max-height: 40vh;
+    overflow-y: auto;
+    overflow-wrap: anywhere;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  .toast button {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    margin: -3px 0;
+    border-radius: 6px;
+    color: inherit;
+  }
+  .toast button:hover {
+    background: color-mix(in oklch, currentColor 14%, transparent);
+  }
   .toast.error {
-    background: var(--danger-soft);
+    /* the soft tint is see-through in the dark theme: over an opaque ground */
+    background: linear-gradient(var(--danger-soft), var(--danger-soft)) var(--raised);
     color: var(--danger);
     box-shadow: var(--shadow-sheet), inset 0 0 0 1px color-mix(in oklch, var(--danger) 45%, transparent);
   }

@@ -1,18 +1,26 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { getVersion } from "@tauri-apps/api/app";
   import { listen } from "@tauri-apps/api/event";
   import { getMotion, setMotion, type Motion } from "#lib/motion.js";
   import { app } from "#lib/state.svelte.js";
   import { api, errorText, type Account, type AiProvider, type DaemonStatus, type OAuthSettings, type PresetInfo } from "#lib/api.js";
   import { providerRisk, streamAi, type AiStream } from "#lib/ai.js";
-  import { avatarColor, initials } from "#lib/format.js";
+  import { initials } from "#lib/format.js";
+  import { inFront, modal } from "#lib/dialog.js";
+  import { press } from "#lib/keys.js";
   import Icon from "./Icon.svelte";
   import { t } from "#lib/i18n/index.js";
 
   const firstRun = !app.accounts.some((a) => a.hasSecret);
   let tab = $state(untrack(() => app.settingsTab));
   app.settingsTab = "account";
+  let sheet = $state<HTMLElement>();
+  let content = $state<HTMLElement>();
+  function show(to: typeof tab) {
+    tab = to;
+    if (content) content.scrollTop = 0;
+  }
 
   // ---------- account ----------
   const blank = (): Account => ({
@@ -54,6 +62,9 @@
     return /^[a-z]{4}( [a-z]{4}){3}$/i.test(p) ? p.replace(/ /g, "") : p;
   };
   let accountStatus = $state<{ ok: boolean; text: string } | null>(null);
+  /** the form as it was opened or saved: tells whether leaving it loses something */
+  let opened = $state.raw(untrack(() => JSON.stringify(account)));
+  let accountDirty = $derived(JSON.stringify(account) !== opened || !!password);
   let busy = $state(false);
   let oauthState = $state<"idle" | "waiting" | "done">("idle");
   let hint = $state("");
@@ -63,6 +74,7 @@
     editingId = id;
     const a = id ? app.account(id) : null;
     account = a ? strip(a) : blank();
+    opened = JSON.stringify(account);
     password = "";
     prevEmail = account.email;
     accountStatus = null;
@@ -241,13 +253,20 @@
   }
 
   async function deleteAccount() {
-    if (!saved || !confirm(t("Remove the account {0} from Yatagarasu?\nThe mail on the server is not touched.", saved.email))) return;
+    const gone = saved;
+    if (!gone) return;
+    const ok = await app.ask({
+      title: t("Remove the account {0} from Yatagarasu?", gone.email),
+      text: t("The mail on the server is not touched. To use the account here again you have to add it and sign in."),
+      ok: t("Remove account"),
+      danger: true,
+    });
+    if (!ok) return;
     try {
-      await api.deleteAccount(saved.id);
+      await api.deleteAccount(gone.id);
       await app.reloadConfig();
       edit(app.accounts[0]?.id ?? null);
-      if (app.view.kind === "folder" && app.view.account === saved?.id) app.view = { kind: "unified" };
-      await app.refreshAll();
+      await app.forgetAccount(gone.id);
       app.notify(t("Account removed"));
     } catch (e) {
       app.notify(errorText(e), "error");
@@ -267,16 +286,32 @@
     reply: string;
   }
   let tests = $state<Record<string, TestRun>>({});
+  const aiForm = () => JSON.stringify([$state.snapshot(providers), defaultProvider, aiStyle]);
+  const aiSaved = $derived(JSON.stringify([app.config?.providers ?? [], app.config?.defaultProvider ?? null, app.config?.aiStyle ?? ""]));
+  let aiDirty = $derived(aiForm() !== aiSaved);
+  /** What is known of a provider: nothing until it is saved, since only then the backend looks at it. */
+  function statusOf(p: AiProvider) {
+    const before = app.config?.providers.find((x) => x.id === p.id);
+    if (!before || before.command !== p.command || before.sandbox !== p.sandbox || before.allow.join() !== p.allow.join()) return { state: "unsaved" as const, problem: null };
+    return app.aiStatus?.find((s) => s.id === p.id) ?? null;
+  }
+  const STATUS = {
+    available: { cls: "good", get label() { return t("Available"); }, get title() { return t("The program is on this computer. “Test” also checks that it answers and that you are signed in."); } },
+    incomplete: { cls: "warn", get label() { return t("Incomplete"); }, title: "" },
+    unavailable: { cls: "bad", get label() { return t("Not available"); }, title: "" },
+    unsaved: { cls: "", get label() { return t("Not saved yet"); }, title: "" },
+  };
   let addOpen = $state(false);
   const sandboxOk = app.config?.sandboxAvailable ?? false;
   const isLinux = app.config?.platform === "linux";
 
   let presets = $state<PresetInfo[]>([]);
-  // installed CLIs are looked up only when the Intelligence tab opens
+  // installed CLIs are looked up only when the Assistant tab opens
   let presetsAsked = false;
   $effect(() => {
     if (tab !== "ai" || presetsAsked) return;
     presetsAsked = true;
+    app.checkAi();
     api.aiPresets().then((p) => (presets = p)).catch(() => {});
   });
   const program = (cmd: string) => cmd.trim().split(/\s+/)[0]?.split("/").pop() ?? "";
@@ -309,6 +344,7 @@
       return false;
     }
     await app.reloadConfig();
+    await app.checkAi();
     if (close) {
       app.notify(t("AI settings saved"));
       app.settingsOpen = false;
@@ -409,7 +445,12 @@
     checking = true;
     await app.checkUpdates(true);
     checking = false;
+    if (!app.update) return;
+    // the button pressed is gone: from here the next Tab is on the one that installs
+    await tick();
+    found?.focus();
   }
+  let found = $state<HTMLElement>();
   let copied = $state(false);
   /** diagnostics text, shown before copying it */
   let diag = $state<string | null>(null);
@@ -435,45 +476,76 @@
       },
     );
   }
-  async function saveGeneral() {
+  /** applied at once, like the rest of this section */
+  async function saveNotifications() {
     try {
       await api.savePreferences(notifications);
       await app.reloadConfig();
-      app.notify(t("Preferences saved"));
-      app.settingsOpen = false;
     } catch (e) {
+      notifications = !notifications;
       app.notify(errorText(e), "error");
     }
   }
+
+  // ---------- leaving ----------
+  /** Asks before throwing away what was typed and not saved. */
+  async function mayLeave(what: "account" | "all") {
+    const lost = [accountDirty && t("Account"), what === "all" && aiDirty && t("Assistant")].filter(Boolean);
+    if (!lost.length) return true;
+    return app.ask({
+      title: t("Discard the changes?"),
+      text: t("Not saved yet: {0}.", lost.join(", ")),
+      ok: t("Discard"),
+      cancel: t("Keep editing"),
+      danger: true,
+    });
+  }
+  async function pickAccount(id: string | null) {
+    if (id !== editingId && (await mayLeave("account"))) edit(id);
+  }
+  async function close() {
+    if (!firstRun && (await mayLeave("all"))) app.settingsOpen = false;
+  }
+  function onKey(e: KeyboardEvent) {
+    if (e.key !== "Escape" || e.defaultPrevented || !press(e) || !inFront(sheet)) return;
+    e.preventDefault();
+    close();
+  }
+  // a sign-in left half way does not go on behind the closed window
+  onMount(() => () => {
+    if (oauthState === "waiting") api.oauthCancel();
+  });
 </script>
 
-<div class="backdrop">
-  <div class="sheet" role="dialog" aria-label={t("Settings")}>
+<svelte:window onkeydown={onKey} />
+
+<div class="backdrop" role="presentation" onclick={(e) => e.target === e.currentTarget && close()}>
+  <div class="sheet" bind:this={sheet} use:modal role="dialog" aria-modal="true" aria-label={t("Settings")}>
     <header>
-      <div class="segmented">
-        <button class:on={tab === "account"} onclick={() => (tab = "account")}><Icon name="envelope" size={14} /> Account</button>
-        <button class:on={tab === "ai"} onclick={() => (tab = "ai")}><Icon name="sparkles" size={14} /> {t("Intelligence")}</button>
-        <button class:on={tab === "general"} onclick={() => (tab = "general")}><Icon name="gear" size={14} /> {t("General")}</button>
-      </div>
+      <nav class="segmented" aria-label={t("Settings sections")}>
+        <button class:on={tab === "account"} aria-current={tab === "account" ? "page" : undefined} onclick={() => show("account")}><Icon name="envelope" size={14} /> {t("Account")}</button>
+        <button class:on={tab === "ai"} aria-current={tab === "ai" ? "page" : undefined} onclick={() => show("ai")}><Icon name="sparkles" size={14} /> {t("Assistant")}</button>
+        <button class:on={tab === "general"} aria-current={tab === "general" ? "page" : undefined} onclick={() => show("general")}><Icon name="gear" size={14} /> {t("General")}</button>
+      </nav>
       {#if !firstRun}
-        <button class="tb-btn close" aria-label={t("Close")} onclick={() => (app.settingsOpen = false)}><Icon name="close" size={16} /></button>
+        <button class="tb-btn close" aria-label={t("Close")} title={t("Close (Esc)")} onclick={close}><Icon name="close" size={16} /></button>
       {/if}
     </header>
 
-    <div class="content" class:split={tab === "account" && !firstRun}>
+    <div class="content" class:split={tab === "account" && !firstRun} bind:this={content}>
       {#if tab === "account"}
         {#if !firstRun}
           <div class="acc-list">
             {#each app.accounts as a (a.id)}
-              <button class="acc" class:on={editingId === a.id} onclick={() => edit(a.id)}>
-                <span class="av" style:background={avatarColor(a.email)}>{initials(a.name || a.email)}</span>
+              <button class="acc" class:on={editingId === a.id} aria-current={editingId === a.id ? "true" : undefined} onclick={() => pickAccount(a.id)}>
+                <span class="av" style:background={app.markOf(a.id).color} style:color={app.markOf(a.id).ink}>{initials(a.name || a.email)}</span>
                 <span class="acc-txt">
                   <b>{a.name || a.email}</b>
                   <small>{a.auth === "oauth2" ? "OAuth2" : t("Password")}{a.hasSecret ? "" : ` · ${t("credentials missing")}`}</small>
                 </span>
               </button>
             {/each}
-            <button class="acc add" class:on={editingId === null} onclick={() => edit(null)}>
+            <button class="acc add" class:on={editingId === null} aria-current={editingId === null ? "true" : undefined} onclick={() => pickAccount(null)}>
               <span class="av plus"><Icon name="plus" size={14} /></span>
               <span class="acc-txt"><b>{t("Add account")}</b></span>
             </button>
@@ -489,7 +561,7 @@
             </div>
           {/if}
           {#if !saved}
-            <div class="presets">
+            <div class="presets" role="group" aria-label={t("Mail service")}>
               {#each Object.keys(mailPresets) as name}
                 <button class="chip" onclick={() => applyPreset(name)}>{name}</button>
               {/each}
@@ -499,9 +571,9 @@
 
           <div class="form">
             <label for="f-name">{t("Name")}</label>
-            <input id="f-name" class="field" bind:value={account.name} placeholder={t("John Smith")} />
+            <input id="f-name" class="field" autocomplete="name" bind:value={account.name} placeholder={t("John Smith")} />
             <label for="f-email">Email</label>
-            <input id="f-email" class="field" type="email" bind:value={account.email} oninput={onEmail} placeholder={t("john@example.com")} />
+            <input id="f-email" class="field" type="email" autocomplete="email" bind:value={account.email} oninput={onEmail} placeholder={t("john@example.com")} />
             {#if quick && cloud}
               <span></span>
               <div class="quick">
@@ -553,7 +625,7 @@
                         <li>{t("Copy the")} <b>{t("Application (client) ID")}</b> {t("and paste it here.")}</li>
                       </ol>
                       <div class="reply">
-                        <input class="field mono" bind:value={msClientId} placeholder="00000000-0000-0000-0000-000000000000" spellcheck="false" />
+                        <input class="field mono" bind:value={msClientId} aria-label={t("Application (client) ID")} placeholder="00000000-0000-0000-0000-000000000000" spellcheck="false" />
                         <button class="btn primary" disabled={setupBusy || !msClientId.trim()} onclick={saveMicrosoft}>{t("Save")}</button>
                       </div>
                     {/if}
@@ -566,17 +638,17 @@
               </div>
             {:else}
             <label for="f-user">{t("User")}</label>
-            <input id="f-user" class="field" bind:value={account.username} />
+            <input id="f-user" class="field" autocomplete="username" bind:value={account.username} />
 
-            <span class="lbl">{t("Sign-in")}</span>
-            <div class="segmented small">
-              <button class:on={account.auth === "password"} onclick={() => setAuth("password")}>{t("Password")}</button>
-              <button class:on={account.auth === "oauth2"} onclick={() => setAuth("oauth2")}>OAuth2</button>
+            <span class="lbl" id="f-auth">{t("Sign-in")}</span>
+            <div class="segmented small" role="group" aria-labelledby="f-auth">
+              <button class:on={account.auth === "password"} aria-pressed={account.auth === "password"} onclick={() => setAuth("password")}>{t("Password")}</button>
+              <button class:on={account.auth === "oauth2"} aria-pressed={account.auth === "oauth2"} onclick={() => setAuth("oauth2")}>OAuth2</button>
             </div>
 
             {#if account.auth === "password"}
               <label for="f-pass">{t("Password")}</label>
-              <input id="f-pass" class="field" type="password" bind:value={password} placeholder={saved?.hasSecret && saved.auth === "password" ? `•••••••• (${t("unchanged")})` : ""} />
+              <input id="f-pass" class="field" type="password" autocomplete="current-password" bind:value={password} placeholder={saved?.hasSecret && saved.auth === "password" ? `•••••••• (${t("unchanged")})` : ""} />
             {:else if account.oauth}
               <label for="f-oprov">Provider</label>
               <select id="f-oprov" class="field" bind:value={account.oauth.provider}>
@@ -633,8 +705,8 @@
             <label for="f-imap">Server</label>
             <div class="server">
               <input id="f-imap" class="field" bind:value={account.imapHost} placeholder={t("imap.example.com")} />
-              <input class="field port" type="number" bind:value={account.imapPort} />
-              <select class="field sec" bind:value={account.imapSecurity}>
+              <input class="field port" type="number" min="1" max="65535" bind:value={account.imapPort} aria-label={t("IMAP port")} />
+              <select class="field sec" bind:value={account.imapSecurity} aria-label={t("IMAP security")}>
                 <option value="tls">SSL/TLS</option>
                 <option value="starttls">STARTTLS</option>
               </select>
@@ -644,8 +716,8 @@
             <label for="f-smtp">Server</label>
             <div class="server">
               <input id="f-smtp" class="field" bind:value={account.smtpHost} placeholder={t("smtp.example.com")} />
-              <input class="field port" type="number" bind:value={account.smtpPort} />
-              <select class="field sec" bind:value={account.smtpSecurity}>
+              <input class="field port" type="number" min="1" max="65535" bind:value={account.smtpPort} aria-label={t("SMTP port")} />
+              <select class="field sec" bind:value={account.smtpSecurity} aria-label={t("SMTP security")}>
                 <option value="tls">SSL/TLS</option>
                 <option value="starttls">STARTTLS</option>
               </select>
@@ -653,7 +725,7 @@
 
             <div class="divider">{t("Signature")}</div>
             <span></span>
-            <textarea class="field area" bind:value={account.signature} placeholder={t("John Smith · Example Ltd.")}></textarea>
+            <textarea class="field area" bind:value={account.signature} aria-label={t("Signature")} placeholder={t("John Smith · Example Ltd.")}></textarea>
             {/if}
           </div>
 
@@ -663,13 +735,25 @@
             </div>
           {/if}
           {#if accountStatus}
-            <div class="status" class:ok={accountStatus.ok}>{accountStatus.text}</div>
+            <div class="status" class:ok={accountStatus.ok} role={accountStatus.ok ? "status" : "alert"}>{accountStatus.text}</div>
           {/if}
         </div>
       {:else if tab === "ai"}
         <p class="intro">
-          {t("Yatagarasu works with any AI that has a command line, local or remote. The prompt is sent on stdin, or written to a private file whose path replaces {prompt_file} (or, not recommended, passed in place of {prompt}). The answer is read from stdout. Every new command must be approved in a system window.")}
+          {t("The assistant runs an AI program installed on this computer, such as Claude Code, Codex or Ollama. An email goes to it only when you ask for something, and only to the program you choose here.")}
         </p>
+        <details class="intro">
+          <summary>{t("How it works, and what the program can see")}</summary>
+          <p>
+            {t("Yatagarasu works with any AI that has a command line, local or remote. The prompt is sent on stdin, or written to a private file whose path replaces {prompt_file} (or, not recommended, passed in place of {prompt}). The answer is read from stdout. Every new command must be approved in a system window.")}
+          </p>
+          <p>
+            {t("Yatagarasu keeps no AI keys and no AI passwords: each program signs in by itself, with “Test”, and keeps its own sign-in.")}
+          </p>
+          <p>
+            {t("There are no MCP servers to connect, on purpose: the text of an email comes from strangers and could use them. The command for Claude Code turns tools and MCP off; the programs marked “agentic” have tools of their own, so leave isolation on.")}
+          </p>
+        </details>
         <p class="intro warn-note">
           {t("Email text can contain hostile instructions. With isolation on, the CLI does not see your home folder, the keyring or other apps: only its own configuration and the folders you allow.")}
         </p>
@@ -690,15 +774,17 @@
 
         <div class="providers">
           {#if !providers.length}
-            <p class="intro">{t("No providers: add one below. You can configure more than one and choose it each time from the AI panel.")}</p>
+            <p class="none"><b>{t("The assistant is not set up")}</b> {t("Add a program here below, test it, then save. You can add more than one and choose it each time from the assistant.")}</p>
           {/if}
           {#each providers as p (p.id)}
             {@const risk = providerRisk(p.command)}
+            {@const status = statusOf(p)}
             <div class="provider">
-              <input type="radio" name="default" value={p.id} bind:group={defaultProvider} title={t("Default")} />
+              <input type="radio" name="default" value={p.id} bind:group={defaultProvider} title={t("Default")} aria-label={t("Use {0} by default", p.name)} />
               <div class="pfields">
                 <div class="name-row">
-                  <input class="field name" bind:value={p.name} />
+                  <input class="field name" bind:value={p.name} aria-label={t("Name")} />
+                  {#if status}<span class="state {STATUS[status.state].cls}" title={STATUS[status.state].title || status.problem}><i></i>{STATUS[status.state].label}</span>{/if}
                   {#if risk === "safe"}
                     <span class="risk safe" title={t("No tools: receives text only")}>{t("text only")}</span>
                   {:else if risk === "agentic"}
@@ -712,8 +798,9 @@
                 </div>
                 <div class="cmd">
                   <Icon name="terminal" size={14} />
-                  <input class="field mono" bind:value={p.command} placeholder={'claude -p --tools ""'} spellcheck="false" />
+                  <input class="field mono" bind:value={p.command} aria-label={t("Command")} placeholder={'claude -p --tools ""'} spellcheck="false" />
                 </div>
+                {#if status?.problem}<p class="problem {STATUS[status.state].cls}">{status.problem}</p>{/if}
                 <label class="check">
                   <input type="checkbox" bind:checked={p.sandbox} />
                   {t("Isolation (bubblewrap)")}{#if !isLinux}<span class="muted"> · {t("available on Linux only")}</span>{/if}
@@ -724,6 +811,7 @@
                     value={p.allow.join(", ")}
                     oninput={(e) => (p.allow = (e.currentTarget as HTMLInputElement).value.split(",").map((x) => x.trim()).filter(Boolean))}
                     placeholder={t("Extra allowed folders, e.g. ~/Documents/Templates (optional)")}
+                    aria-label={t("Extra allowed folders")}
                     spellcheck="false"
                   />
                 {/if}
@@ -741,6 +829,7 @@
                           class="field mono"
                           bind:value={run.reply}
                           placeholder={t("If the CLI asks for a sign-in code, paste it here")}
+                          aria-label={t("Answer to the program")}
                           spellcheck="false"
                           onkeydown={(e) => e.key === "Enter" && sendReply(run)}
                         />
@@ -756,19 +845,19 @@
                 {:else}
                   <button class="btn small" disabled={!p.command.trim()} onclick={() => testProvider(p)}>{t("Test")}</button>
                 {/if}
-                <button class="tb-btn" aria-label={t("Remove")} onclick={() => removeProvider(p.id)}><Icon name="trash" size={15} /></button>
+                <button class="tb-btn" aria-label={t("Remove {0}", p.name)} title={t("Remove")} onclick={() => removeProvider(p.id)}><Icon name="trash" size={15} /></button>
               </div>
             </div>
           {/each}
         </div>
 
         <div class="add">
-          <button class="btn" onclick={() => (addOpen = !addOpen)}><Icon name="plus" size={14} /> {t("Add provider")}</button>
+          <button class="btn" aria-expanded={addOpen} onclick={() => (addOpen = !addOpen)}><Icon name="plus" size={14} /> {t("Add provider")}</button>
           {#if addOpen}
             <div class="menu">
               {#each sortedPresets as pr (pr.id)}
                 <button onclick={() => addProvider(pr)}>
-                  <b>{pr.name}</b><span>{pr.note}{#if pr.installed} · <em>{t("installed")}</em>{/if}</span><code>{pr.command}</code>
+                  <b>{pr.name}</b><span>{pr.note}{#if pr.installed}{" · "}<em>{t("installed")}</em>{/if}</span><code>{pr.command}</code>
                 </button>
               {/each}
               <button onclick={() => addProvider()}><b>{t("Custom…")}</b><span>{t("Any command")}</span></button>
@@ -780,7 +869,7 @@
         <textarea id="ai-style" class="field area" bind:value={aiStyle} placeholder={t("E.g. Be informal with colleagues, sign as “Alex”, short replies.")}></textarea>
       {:else}
         <label class="check big">
-          <input type="checkbox" bind:checked={notifications} />
+          <input type="checkbox" bind:checked={notifications} onchange={saveNotifications} />
           <span>
             <b>{t("Notifications for new mail")}</b>
             <small>{t("Yatagarasu stays connected to the Inbox of every account (IMAP IDLE) and shows a system notification with sender and subject.")}</small>
@@ -834,9 +923,20 @@
             <b>{t("Animations")}</b>
             <small>{t("macOS style: smooth transitions for windows, menus and panels, run by the GPU. Reduced: almost no movement.")}</small>
           </div>
-          <div class="segmented small motion">
-            <button class:on={motion === "full"} onclick={() => chooseMotion("full")}>{t("macOS style")}</button>
-            <button class:on={motion === "reduced"} onclick={() => chooseMotion("reduced")}>{t("Reduced")}</button>
+          <div class="segmented small motion" role="group" aria-label={t("Animations")}>
+            <button class:on={motion === "full"} aria-pressed={motion === "full"} onclick={() => chooseMotion("full")}>{t("macOS style")}</button>
+            <button class:on={motion === "reduced"} aria-pressed={motion === "reduced"} onclick={() => chooseMotion("reduced")}>{t("Reduced")}</button>
+          </div>
+        </div>
+
+        <div class="about">
+          <div>
+            <b>{t("One-letter shortcuts")}</b>
+            <small>{t("E archives, U marks as read, J and K move… Turn them off if you dictate with your voice or press them by mistake: those with Ctrl, the arrows and Del stay.")}</small>
+          </div>
+          <div class="segmented small motion" role="group" aria-label={t("One-letter shortcuts")}>
+            <button class:on={app.letters} aria-pressed={app.letters} onclick={() => app.setLetters(true)}>{t("shortcuts|On")}</button>
+            <button class:on={!app.letters} aria-pressed={!app.letters} onclick={() => app.setLetters(false)}>{t("shortcuts|Off")}</button>
           </div>
         </div>
 
@@ -861,9 +961,19 @@
         <div class="about">
           <div>
             <b>Yatagarasu {version}</b>
-            <small>{t("Updates are checked automatically at startup and every 6 hours; they are installed only if signed.")}</small>
+            {#if app.update}
+              <p class="found" tabindex="-1" bind:this={found}>{t("Yatagarasu {0} is available", app.update.version)}</p>
+              {#if app.update.notes}<small class="notes">{app.update.notes}</small>{/if}
+              {#if app.draft}<small class="warn-inline">{t("First send or save the message you are writing: Yatagarasu restarts.")}</small>{/if}
+            {:else}
+              <small>{t("Updates are checked automatically at startup and every 6 hours; they are installed only if signed.")}</small>
+            {/if}
           </div>
-          <button class="btn" disabled={checking} onclick={checkNow}>{checking ? t("Checking…") : t("Check for updates")}</button>
+          {#if app.update}
+            <button class="btn primary" disabled={app.updating || !!app.draft} onclick={() => app.installUpdate()}>{app.updating ? t("Updating…") : t("Update and restart")}</button>
+          {:else}
+            <button class="btn" disabled={checking} onclick={checkNow}>{checking ? t("Checking…") : t("Check for updates")}</button>
+          {/if}
         </div>
         <div class="about">
           <div>
@@ -897,7 +1007,8 @@
       {:else if tab === "ai"}
         <button class="btn primary" onclick={() => saveAi()}>{t("Save")}</button>
       {:else}
-        <button class="btn primary" onclick={saveGeneral}>{t("Save")}</button>
+        <span class="small-note grow">{t("Changes here apply at once.")}</span>
+        {#if !firstRun}<button class="btn primary" onclick={close}>{t("Done")}</button>{/if}
       {/if}
     </footer>
   </div>
@@ -907,7 +1018,7 @@
   .backdrop {
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.2);
+    background: var(--scrim);
     display: grid;
     place-items: center;
     z-index: 60;
@@ -946,6 +1057,7 @@
     padding: 2px;
     border-radius: 8px;
     background: var(--bg-input);
+    box-shadow: inset 0 0 0 1px var(--separator);
   }
   .segmented button {
     display: inline-flex;
@@ -960,9 +1072,11 @@
   .segmented button.on {
     background: var(--bg-elevated);
     color: var(--text);
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12), 0 0 0 0.5px var(--separator);
+    box-shadow: 0 0 0 1px var(--separator);
   }
   .content {
+    flex: 1;
+    min-height: 0;
     overflow-y: auto;
     padding: 18px 26px;
   }
@@ -993,6 +1107,7 @@
     padding: 0 12px;
     border-radius: 12px;
     background: var(--bg-input);
+    box-shadow: inset 0 0 0 1px var(--separator-strong);
     font-size: 12px;
     font-weight: 500;
   }
@@ -1018,11 +1133,9 @@
   }
   .divider {
     grid-column: 1 / -1;
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 600;
-    color: var(--text-3);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
+    color: var(--text-2);
     padding: 10px 0 0;
     border-top: 0.5px solid var(--separator);
     margin-top: 6px;
@@ -1041,7 +1154,7 @@
     margin-top: 14px;
     padding: 9px 12px;
     border-radius: 8px;
-    background: color-mix(in srgb, var(--danger) 12%, transparent);
+    background: var(--danger-soft);
     color: var(--danger);
     font-size: 12.5px;
     white-space: pre-wrap;
@@ -1049,23 +1162,78 @@
     -webkit-user-select: text;
   }
   .status.ok {
-    background: color-mix(in srgb, #34c759 14%, transparent);
-    color: #248a3d;
+    background: color-mix(in oklch, var(--success) 14%, transparent);
+    color: var(--success);
   }
   .intro {
     margin: 0 0 14px;
     color: var(--text-2);
     font-size: 12.5px;
   }
+  .intro summary {
+    width: fit-content;
+    border-radius: 4px;
+    color: var(--accent-text);
+    font-weight: 500;
+  }
+  .intro p {
+    margin: 8px 0 0;
+  }
   code,
   .mono {
-    font-family: ui-monospace, "JetBrains Mono", "SF Mono", monospace;
+    font-family: var(--font-mono);
     font-size: 12px;
   }
   .warn-note {
     padding: 8px 10px;
     border-radius: 8px;
-    background: color-mix(in srgb, var(--flag) 12%, transparent);
+    background: color-mix(in oklch, var(--warning) 10%, transparent);
+    color: var(--text);
+  }
+  .none {
+    margin: 0;
+    padding: 14px 16px;
+    border-radius: 10px;
+    background: var(--bg-selected-muted);
+    color: var(--text-2);
+  }
+  .none b {
+    display: block;
+    margin-bottom: 3px;
+    color: var(--text);
+  }
+  .state {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-2);
+  }
+  .state i {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--text-3);
+  }
+  .good {
+    color: var(--success);
+  }
+  .warn {
+    color: var(--warning);
+  }
+  .bad {
+    color: var(--danger);
+  }
+  .state.good i,
+  .state.warn i,
+  .state.bad i {
+    background: currentColor;
+  }
+  .problem {
+    margin: 0;
+    font-size: 12px;
+    overflow-wrap: anywhere;
   }
   .name-row {
     display: flex;
@@ -1074,20 +1242,18 @@
   }
   .risk {
     flex-shrink: 0;
-    font-size: 10.5px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.03em;
-    padding: 2px 7px;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 1px 7px;
     border-radius: 5px;
   }
   .risk.safe {
-    color: #248a3d;
-    background: color-mix(in srgb, #34c759 16%, transparent);
+    color: var(--success);
+    background: color-mix(in oklch, var(--success) 13%, transparent);
   }
   .risk.agentic {
-    color: #c93400;
-    background: color-mix(in srgb, var(--flag) 18%, transparent);
+    color: var(--warning);
+    background: color-mix(in oklch, var(--warning) 13%, transparent);
   }
   .risk.unknown {
     color: var(--text-2);
@@ -1147,7 +1313,7 @@
     align-items: center;
     gap: 6px;
     white-space: pre-wrap;
-    font-family: ui-monospace, monospace;
+    font-family: var(--font-mono);
     max-height: 120px;
     overflow: auto;
     user-select: text;
@@ -1159,7 +1325,7 @@
     border-radius: 7px;
     background: var(--bg-selected-muted);
     color: var(--text);
-    font: 11.5px/1.45 ui-monospace, monospace;
+    font: 12px/1.45 var(--font-mono);
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     max-height: 180px;
@@ -1174,7 +1340,7 @@
     display: inline;
     padding: 0;
     font: inherit;
-    color: var(--accent);
+    color: var(--accent-text);
     text-decoration: underline;
     text-align: left;
     word-break: break-all;
@@ -1201,7 +1367,7 @@
     gap: 4px;
   }
   .test.ok {
-    color: #248a3d;
+    color: var(--success);
   }
   .test.bad {
     color: var(--danger);
@@ -1216,19 +1382,14 @@
     padding: 0 10px;
   }
   .add {
-    position: relative;
     margin: 12px 0 18px;
   }
+  /* in the page, not over it: the window scrolls and would cut it */
   .menu {
-    position: absolute;
-    top: 34px;
-    left: 0;
-    z-index: 5;
-    width: 380px;
+    margin-top: 8px;
     padding: 5px;
     border-radius: 10px;
-    background: var(--bg-elevated);
-    box-shadow: var(--shadow-sheet);
+    box-shadow: inset 0 0 0 1px var(--separator);
     display: flex;
     flex-direction: column;
   }
@@ -1246,22 +1407,16 @@
   }
   .menu button code {
     grid-column: 1 / -1;
-    color: var(--text-3);
-    font-size: 11px;
+    color: var(--text-2);
+    overflow-wrap: anywhere;
   }
   .menu button:hover {
-    background: var(--accent);
-    color: #fff;
+    background: var(--raised-selected);
   }
   .menu button em {
     font-style: normal;
     font-weight: 600;
-    color: #248a3d;
-  }
-  .menu button:hover em,
-  .menu button:hover span,
-  .menu button:hover code {
-    color: rgba(255, 255, 255, 0.8);
+    color: var(--success);
   }
   .style-label {
     display: block;
@@ -1320,8 +1475,7 @@
     border-radius: 50%;
     display: grid;
     place-items: center;
-    color: #fff;
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 600;
   }
   .av.plus {
@@ -1345,7 +1499,7 @@
   }
   .acc-txt small {
     color: var(--text-2);
-    font-size: 11px;
+    font-size: 12px;
   }
   .acc-form {
     min-width: 0;
@@ -1371,7 +1525,7 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    color: #248a3d;
+    color: var(--success);
     font-size: 12px;
     font-weight: 600;
   }
@@ -1415,7 +1569,7 @@
     display: inline;
     padding: 0;
     font: inherit;
-    color: var(--accent);
+    color: var(--accent-text);
   }
   .link:hover {
     text-decoration: underline;
@@ -1426,13 +1580,13 @@
   }
   .small-note {
     margin: 0;
-    font-size: 11.5px;
+    font-size: 12px;
     color: var(--text-2);
   }
   .bad-note {
     padding: 8px 10px;
     border-radius: 8px;
-    background: color-mix(in srgb, var(--danger) 12%, transparent);
+    background: var(--danger-soft);
     color: var(--danger);
   }
   .check {
@@ -1479,16 +1633,27 @@
   .about b {
     font-size: 13px;
   }
-  .about small {
+  .about small,
+  .check small {
     color: var(--text-2);
-    font-size: 11.5px;
+    font-size: 12px;
     line-height: 1.4;
+  }
+  .about .found {
+    margin: 0;
+    outline: none;
+    font-weight: 500;
+  }
+  .about .notes {
+    white-space: pre-line;
+    max-height: 7.5em;
+    overflow-y: auto;
   }
   .diag {
     width: 100%;
     height: 150px;
     margin-top: 10px;
-    font: 11px/1.45 ui-monospace, monospace;
+    font: 12px/1.45 var(--font-mono);
     white-space: pre;
   }
   .sender-list {
@@ -1519,31 +1684,27 @@
     gap: 7px;
   }
   .pill {
-    font-size: 10.5px;
-    font-weight: 600;
+    font-size: 12px;
+    font-weight: 500;
     padding: 1px 7px;
     border-radius: 99px;
     color: var(--text-2);
     background: var(--bg-selected-muted);
   }
   .pill.on {
-    color: #248a3d;
-    background: color-mix(in srgb, #34c759 16%, transparent);
+    color: var(--success);
+    background: color-mix(in oklch, var(--success) 13%, transparent);
   }
   .warn-inline {
-    color: var(--flag);
+    color: var(--warning);
   }
   .muted {
     color: var(--text-3);
   }
   .small-field {
     height: 26px;
-    font-size: 11.5px;
   }
   .grow {
     flex: 1;
-  }
-  .btn.danger {
-    color: var(--danger);
   }
 </style>

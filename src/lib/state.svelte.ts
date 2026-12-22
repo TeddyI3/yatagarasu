@@ -1,3 +1,4 @@
+import { tick } from "svelte";
 import {
   api,
   errorText,
@@ -15,7 +16,10 @@ import {
 import { categoryOf, dropLegacyTriage, legacyTriage, triageKeyOf, type Category, type Triage } from "./triage";
 import { locale, t, tn } from "./i18n";
 import { isColor } from "./colors";
+import { inkOn } from "./ink";
+import { getMotion } from "./motion";
 import { parseSidebar, toggleFolded, toggleMini, withScope, SIDEBAR_KEY, type SidebarPrefs } from "./sidebar";
+import { aiReport, type ProviderStatus } from "./aistate";
 
 export interface PendingLink {
   url: string;
@@ -80,6 +84,17 @@ function loadList(key: string): string[] {
 }
 const UNIFIED_PAGE = 40;
 
+/** A message, wherever it is: what the backend needs to act on it. */
+export interface MessageRef {
+  account: string;
+  folder: string;
+  uid: number;
+}
+const refOf = (key: string): MessageRef => {
+  const [account, folder, uid] = key.split("\u0000");
+  return { account, folder, uid: Number(uid) };
+};
+
 const byDate = (a: MessageSummary, b: MessageSummary) => (b.date ?? 0) - (a.date ?? 0);
 
 /** Union of two lists (same message only once, even if in several folders), newest first. */
@@ -95,6 +110,16 @@ function mergeLists(a: MessageSummary[], b: MessageSummary[]): MessageSummary[] 
     out.push(m);
   }
   return out.sort(byDate);
+}
+
+/** What `ask` shows: the action in plain words, and the name of its button. */
+export interface Question {
+  title: string;
+  text?: string;
+  ok: string;
+  cancel?: string;
+  /** cannot be undone: red button, and the focus starts on Cancel */
+  danger?: boolean;
 }
 
 /** most messages in one PDF: each one is laid out in the page before printing */
@@ -115,10 +140,22 @@ class AppState {
   cursor = $state<string | null>(null);
   /** where Shift+click and Shift+arrows extend from */
   private anchor: string | null = null;
+  /** the message on screen; for a moment, while another one loads, still the previous one (see `current`) */
   message = $state.raw<FullMessage | null>(null);
+  /** why the selected message did not load */
+  messageError = $state<string | null>(null);
+  private staleTimer: ReturnType<typeof setTimeout> | undefined;
   /** other messages of the same conversation */
   thread = $state.raw<MessageSummary[]>([]);
   loadingList = $state(false);
+  /** accounts whose messages could not be read, last time the current list was loaded, and why */
+  private listErrors = $state.raw<Record<string, string>>({});
+  /** the same for the folders, until they are read */
+  folderErrors = $state<Record<string, string>>({});
+  /** which list `messages` is: a view, or a search in it */
+  listOf = $state("");
+  /** The search whose results are in the list: while one is being typed it is still the one before. */
+  listSearch = $state("");
   loadingMessage = $state(false);
   search = $state("");
   /** local results already shown, the server is still searching */
@@ -136,6 +173,10 @@ class AppState {
   /** tab shown when Settings opens */
   settingsTab = $state<"account" | "ai" | "general">("account");
   aiOpen = $state(false);
+  /** width of the window, for the panes that fit (App.svelte) */
+  width = $state(innerWidth);
+  /** what the AI providers can do now, as the backend finds them; null = not asked yet */
+  aiStatus = $state.raw<ProviderStatus[] | null>(null);
   /** mail or calendar (remembered between launches) */
   mode = $state<"mail" | "calendar">(localStorage.getItem("mode") === "calendar" ? "calendar" : "mail");
   /** icon-only mode and folded accounts, kept between sessions (issue #7) */
@@ -150,6 +191,10 @@ class AppState {
   linkLabels = $state.raw(new Map<string, string[]>());
   pendingLink = $state<PendingLink | null>(null);
   toast = $state<{ text: string; kind: "info" | "error" } | null>(null);
+  /** Shortcuts of a letter alone (E, U, J…): who dictates, or hits keys by mistake, can turn them off (WCAG 2.1.4). */
+  letters = $state(localStorage.getItem("letters") !== "off");
+  /** question on screen (Confirm.svelte) */
+  question = $state.raw<(Question & { answer: (yes: boolean) => void }) | null>(null);
   /** new version found by the automatic check */
   update = $state<UpdateInfo | null>(null);
   updating = $state(false);
@@ -169,7 +214,8 @@ class AppState {
   private toastTimer: ReturnType<typeof setTimeout> | undefined;
   private listToken = 0;
   /** unified mailbox: progress per account */
-  private cursors: Record<string, { offset: number; total: number }> = {};
+  /** messages in the folder of each account in the list, last time its server answered */
+  private totals: Record<string, number> = {};
 
   get accounts(): PublicAccount[] {
     return this.config?.accounts ?? [];
@@ -210,6 +256,30 @@ class AppState {
   get selectedSummary() {
     return this.messages.find((m) => msgKey(m) === this.selected) ?? null;
   }
+  /**
+   * The selected message, also while its text is still loading: what E, Delete,
+   * L… act on. `message` is not enough: for a moment it is the previous one, and
+   * the key would archive that.
+   */
+  get target(): MessageRef | null {
+    return this.selected && !this.multi ? refOf(this.selected) : null;
+  }
+  /** Read and flagged, for the selected message; from the list if it is still loading. */
+  get targetFlags(): { seen: boolean; flagged: boolean } | null {
+    if (!this.target) return null;
+    const s = this.selectedSummary;
+    return s ?? (this.current && { seen: true, flagged: this.current.flagged });
+  }
+  /** The selected message once it is loaded, never the previous one. */
+  get current(): FullMessage | null {
+    return this.message && msgKey(this.message) === this.selected ? this.message : null;
+  }
+  /** Reply, forward…: runs `f` with the whole message, waiting for it if it is still loading. */
+  async withFull(m: MessageRef | null, f: (full: FullMessage) => void) {
+    const full = m && (await this.fullMessage(m));
+    // pressed twice while waiting: what is being written stays
+    if (full && !this.draft) f(full);
+  }
   /** Replaces a message in the list (copy-on-write, `messages` is raw). */
   private patchMessage(key: string, changes: Partial<MessageSummary>) {
     const i = this.messages.findIndex((x) => msgKey(x) === key);
@@ -229,6 +299,13 @@ class AppState {
     });
   });
 
+  /** The color of an account, the same wherever it appears, and what can be read on it: the user's choice, else one of six. */
+  markOf(id: string): { color: string; ink: string } {
+    const chosen = this.colors[id];
+    if (chosen) return { color: chosen, ink: inkOn(chosen) };
+    const i = Math.max(0, this.accounts.findIndex((a) => a.id === id));
+    return { color: `var(--acct-${(i % 6) + 1})`, ink: "var(--acct-ink)" };
+  }
   /** Color of a folder (or of its account, if the folder has none). */
   colorOf(account: string, path?: string): string | null {
     return (path !== undefined ? this.colors[`${account}\u0000${path}`] : undefined) ?? this.colors[account] ?? null;
@@ -238,9 +315,45 @@ class AppState {
     localStorage.setItem(SIDEBAR_KEY, JSON.stringify(next));
   }
 
-  /** Sidebar pane shown or hidden, the rail stays (Ctrl+B). */
+  /** The assistant is open where there is no room for every pane: the message comes first. */
+  private get squeezed() {
+    return this.aiOpen && this.mode === "mail" && this.width < 1520;
+  }
+  get sidebarShown() {
+    return !this.sidebar.mini && !this.squeezed;
+  }
+  get listShown() {
+    return !(this.squeezed && this.width < 1200);
+  }
+
+  /** Sidebar pane shown or hidden, the rail stays (Ctrl+B). In a narrow window it takes the place of the assistant. */
   toggleSidebar() {
-    this.saveSidebar(toggleMini(this.sidebar));
+    const makeRoom = this.squeezed;
+    if (makeRoom) this.aiOpen = false;
+    if (!makeRoom || this.sidebar.mini) this.saveSidebar(toggleMini(this.sidebar));
+  }
+
+  setLetters(on: boolean) {
+    this.letters = on;
+    localStorage.setItem("letters", on ? "on" : "off");
+  }
+  /** A tooltip, without its "(E)" if that key does nothing. */
+  tip(text: string) {
+    return this.letters ? text : text.replace(/ \(\p{L}\)$/u, "");
+  }
+
+  /** The next screenful of the open message (Space), or the one before. */
+  scrollMessage(way: 1 | -1) {
+    const s = document.querySelector<HTMLElement>(".reader .scroll");
+    s?.scrollBy({ top: way * (s.clientHeight - 60), behavior: getMotion() === "full" ? "smooth" : "auto" });
+  }
+
+  /** Goes to the search field of the list (Ctrl+F), from anywhere. */
+  async focusSearch() {
+    if (this.mode !== "mail") this.setMode("mail");
+    if (!this.listShown) this.aiOpen = false;
+    await tick();
+    document.querySelector<HTMLInputElement>(".list .sfield input")?.focus();
   }
 
   /** Shows or hides one account's folders; the other accounts stay as they are. */
@@ -308,11 +421,32 @@ class AppState {
     localStorage.setItem("mode", mode);
   }
 
+  /**
+   * Asks for a yes or a no. Never `confirm()`: in the real window
+   * tauri-plugin-dialog replaces it with an async function, and a promise in an
+   * `if` is always a yes. Until 0.4.0 that removed an account at the first click
+   * and sent text with keys in it without the warning.
+   */
+  ask(q: Question): Promise<boolean> {
+    this.question?.answer(false);
+    return new Promise((resolve) => {
+      const answer = (yes: boolean) => {
+        this.question = null;
+        resolve(yes);
+      };
+      this.question = { ...q, answer };
+    });
+  }
+
   notify(text: string, kind: "info" | "error" = "info") {
     if (kind === "error") this.logError(text);
     this.toast = { text, kind };
+    this.holdToast(false);
+  }
+  /** `on`: the message stays, because the pointer or the focus is on it. */
+  holdToast(on: boolean) {
     clearTimeout(this.toastTimer);
-    this.toastTimer = setTimeout(() => (this.toast = null), kind === "error" ? 7000 : 3500);
+    if (!on) this.toastTimer = setTimeout(() => (this.toast = null), this.toast?.kind === "error" ? 9000 : 3500);
   }
 
   logError(text: string) {
@@ -408,15 +542,51 @@ class AppState {
 
   async reloadConfig() {
     this.config = await api.getConfig();
+    if (this.aiStatus) this.checkAi();
   }
 
-  async refreshFolders(account: string) {
+  /** Looks again at what the AI providers can do (no program is run). */
+  async checkAi() {
+    try {
+      this.aiStatus = await api.aiStatus();
+    } catch (e) {
+      this.logError(errorText(e));
+    }
+  }
+  /** State of a provider (the default one if `wanted` is null) and what is wrong with it. */
+  aiReport(wanted: string | null = null) {
+    return aiReport(this.config?.providers ?? [], wanted, this.config?.defaultProvider ?? null, this.aiStatus);
+  }
+  /** Whether AI requests can start now; asks the backend the first time. */
+  async aiUsable(): Promise<boolean> {
+    if (!this.aiStatus) await this.checkAi();
+    const { state } = this.aiReport();
+    return state === "available" || state === "checking";
+  }
+  openAiSettings() {
+    this.settingsTab = "ai";
+    this.settingsOpen = true;
+  }
+
+  /** `quiet`: whoever asks tells the error. */
+  async refreshFolders(account: string, quiet = false) {
     try {
       this.folders[account] = await api.listFolders(account);
+      delete this.folderErrors[account];
     } catch (e) {
-      const a = this.account(account);
-      this.notify(`${a?.email ?? account}: ${errorText(e)}`, "error");
+      this.folderErrors[account] = errorText(e);
+      if (!quiet) this.notify(`${this.account(account)?.email ?? account}: ${errorText(e)}`, "error");
     }
+  }
+
+  /** What the current list may lack: the accounts that did not answer, and why. */
+  get listTrouble(): { account: PublicAccount; why: string }[] {
+    const { view } = this;
+    return this.accounts.flatMap((a) => {
+      if (view.kind === "folder" && view.account !== a.id) return [];
+      const why = this.listErrors[a.id] ?? (this.folders[a.id] ? undefined : this.folderErrors[a.id]);
+      return why ? [{ account: a, why }] : [];
+    });
   }
 
   /** Folders from the local cache: instant, before asking the server. */
@@ -472,16 +642,32 @@ class AppState {
     for (const k of Object.keys(this.folders)) if (!ids.includes(k)) delete this.folders[k];
     if (!this.bootChecked) await this.loadCachedFolders(ids);
     this.bootChecked = false;
-    const cached = ids.length > 0 && ids.every((id) => this.folders[id]);
+    const known = ids.filter((id) => this.folders[id]);
     let shown: Promise<void> | null = null;
-    if (cached) {
+    if (known.length) {
       this.fixView(ids);
       shown = this.loadMessages();
-    }
-    await Promise.all(ids.map((id) => this.refreshFolders(id)));
+    } else this.loadingList = ids.length > 0; // the folders come first: until then the list is not empty, it is not here
+    await Promise.all(ids.map((id) => this.refreshFolders(id, true)));
     const moved = this.fixView(ids);
-    if (!shown || moved) await this.loadMessages();
+    // an account whose folders came only now is not in the list yet
+    const joined = ids.some((id) => this.folders[id] && !known.includes(id));
+    if (!shown || moved || joined) await this.loadMessages();
     else await shown;
+    // of the accounts in the list, the list itself says that they do not answer
+    const untold = ids.filter((id) => this.folderErrors[id] && !this.listTrouble.some((x) => x.account.id === id));
+    if (untold.length) this.notify(untold.map((id) => `${this.account(id)?.email ?? id}: ${this.folderErrors[id]}`).join("\n"), "error");
+  }
+
+  /** An account was removed: nothing of it stays on screen. */
+  async forgetAccount(id: string) {
+    delete this.folders[id];
+    this.clearPicked();
+    this.deselect();
+    this.messages = this.messages.filter((m) => m.account !== id);
+    this.total = this.messages.length;
+    if (this.view.kind === "folder" && this.view.account === id) this.view = { kind: "unified" };
+    await this.refreshAll();
   }
 
   /** Changes reported by IMAP IDLE. */
@@ -493,9 +679,11 @@ class AppState {
       const inbox = this.roleFolder(account, "inbox")?.path;
       if (inbox) await this.refreshUnread(account, inbox);
       else await this.refreshFolders(account);
+      // a list still on its way may have been read before this change
+      while (this.loadingList) await new Promise((r) => setTimeout(r, 300));
       const showing =
         this.view.kind === "unified" || (this.view.account === account && this.view.path === inbox);
-      if (showing && !this.search && !this.loadingList) await this.loadMessages(true);
+      if (showing && !this.search) await this.loadMessages(true);
     }, 800);
   }
 
@@ -512,9 +700,7 @@ class AppState {
     this.search = "";
     this.triageFilter = null;
     this.clearPicked();
-    this.selected = null;
-    this.message = null;
-    this.thread = [];
+    this.deselect();
     await this.loadMessages();
   }
 
@@ -527,30 +713,22 @@ class AppState {
     // at startup it already arrived with `bootstrap`
     const boot = this.bootInbox;
     this.bootInbox = null;
-    if (boot) {
-      if (this.view.kind === "folder") {
-        const p = boot[this.view.account];
-        if (p?.messages.length && this.roleFolder(this.view.account, "inbox")?.path === this.view.path) return p;
-      } else {
-        const pages = this.unifiedAccounts().map((a) => boot[a.id]);
-        if (pages.length && pages.every((p) => p)) {
-          const messages = pages.flatMap((p) => p.messages).sort(byDate);
-          if (messages.length) return { messages, total: pages.reduce((n, p) => n + p.total, 0) };
-        }
-      }
-      // `bootstrap` already looked in the cache: no more requests
-      if (this.view.kind === "unified" || this.roleFolder(this.view.account, "inbox")?.path === this.view.path) return null;
-    }
     try {
       if (this.view.kind === "folder") {
-        const page = await api.cachedMessages(this.view.account, this.view.path, 0, PAGE);
-        return page && page.messages.length ? page : null;
+        const { account, path } = this.view;
+        // of the inbox, `bootstrap` already looked in the cache: no more requests
+        const page = boot && this.roleFolder(account, "inbox")?.path === path ? boot[account] : await api.cachedMessages(account, path, 0, PAGE);
+        if (!page?.messages.length) return null;
+        this.totals[account] = page.total;
+        return page;
       }
       const accs = this.unifiedAccounts();
-      const pages = await Promise.all(accs.map((a) => api.cachedMessages(a.id, this.roleFolder(a.id, "inbox")!.path, 0, UNIFIED_PAGE)));
-      if (!pages.some((p) => p?.messages.length)) return null;
-      const messages = pages.flatMap((p) => p?.messages ?? []).sort((a, b) => (b.date ?? 0) - (a.date ?? 0));
-      return { messages, total: pages.reduce((n, p) => n + (p?.total ?? 0), 0) };
+      const pages = boot
+        ? accs.map((a) => boot[a.id])
+        : await Promise.all(accs.map((a) => api.cachedMessages(a.id, this.roleFolder(a.id, "inbox")!.path, 0, UNIFIED_PAGE)));
+      pages.forEach((p, i) => p && (this.totals[accs[i].id] = p.total));
+      const messages = pages.flatMap((p) => p?.messages ?? []).sort(byDate);
+      return messages.length ? { messages, total: pages.reduce((n, p) => n + (p?.total ?? 0), 0) } : null;
     } catch {
       return null;
     }
@@ -570,15 +748,19 @@ class AppState {
   }
 
   /**
-   * `soft`: background refresh, without losing the selection. Otherwise it
-   * shows the cache immediately (if any) and then syncs with the server on the
-   * background connection, so clicks do not wait. A search shows the local
-   * results immediately and then adds the server's (which also searches the
-   * text and messages never downloaded).
+   * `soft`: background refresh, without losing the selection; the same list
+   * loaded again is always so, and stays as long as it is: who has scrolled
+   * keeps the place. Otherwise it shows the cache immediately (if any) and
+   * then syncs with the server on the background connection, so clicks do not
+   * wait. A search shows the local results immediately and then adds the
+   * server's (which also searches the text and messages never downloaded).
+   * Of an account that does not answer, what is already in the list stays.
    */
   async loadMessages(soft = false) {
     const token = ++this.listToken;
     const q = this.search.trim();
+    const of = JSON.stringify([this.view, q]);
+    if (!q && of === this.listOf && this.messages.length) soft = true;
     let fromCache = false;
     if (q) {
       const local = await this.localSearch(q);
@@ -588,61 +770,89 @@ class AppState {
       fromCache = local.length > 0;
       this.loadTriageFor(local);
     } else if (!soft) {
+      this.totals = {};
       const cached = await this.cachedPage();
       if (token !== this.listToken) return;
-      if (cached) {
-        this.messages = cached.messages;
-        this.total = cached.total;
-        fromCache = true;
-        this.loadTriageFor(cached.messages);
-      }
+      // nothing saved: the messages of the list before do not stay under the title of this one
+      this.messages = cached?.messages ?? [];
+      this.total = cached?.total ?? 0;
+      fromCache = !!cached;
+      this.loadTriageFor(this.messages);
     }
+    this.listOf = of;
+    this.listSearch = q;
     if (fromCache) soft = true;
     this.loadingList = !soft;
     this.searchingServer = !!q;
-    try {
-      let messages: MessageSummary[];
-      let total: number;
-      if (this.view.kind === "folder") {
-        const { account, path } = this.view;
-        const page = q ? await api.searchMessages(account, path, q) : await api.listMessages(account, path, 0, PAGE, soft);
-        messages = page.messages;
-        total = page.total;
+    const { parts, size } = this.listParts();
+    const pages = await Promise.allSettled(
+      parts.map(({ id, path }) => (q ? api.searchMessages(id, path, q) : api.listMessages(id, path, 0, Math.max(size, this.shownOf(id).length), soft))),
+    );
+    if (token !== this.listToken) return;
+    let messages: MessageSummary[] = [];
+    let total = 0;
+    const errors: Record<string, string> = {};
+    pages.forEach((p, i) => {
+      const { id } = parts[i];
+      if (p.status === "fulfilled") {
+        messages.push(...p.value.messages);
+        if (!q) this.totals[id] = p.value.total;
       } else {
-        const accs = this.unifiedAccounts();
-        const pages = await Promise.allSettled(
-          accs.map((a) => {
-            const inbox = this.roleFolder(a.id, "inbox")!.path;
-            return q ? api.searchMessages(a.id, inbox, q) : api.listMessages(a.id, inbox, 0, UNIFIED_PAGE, soft);
-          }),
-        );
-        messages = [];
-        total = 0;
-        this.cursors = {};
-        pages.forEach((p, i) => {
-          if (p.status === "fulfilled") {
-            messages.push(...p.value.messages);
-            total += p.value.total;
-            this.cursors[accs[i].id] = { offset: p.value.messages.length, total: p.value.total };
-          } else this.notify(`${accs[i].email}: ${errorText(p.reason)}`, "error");
-        });
-        messages.sort(byDate);
+        messages.push(...this.shownOf(id));
+        errors[id] = errorText(p.reason);
       }
-      if (token !== this.listToken) return;
-      if (q) {
-        messages = mergeLists(this.messages, messages);
-        total = messages.length;
-      }
-      this.messages = messages;
-      this.total = total;
-      this.loadTriageFor(messages);
+      total += this.totals[id] ?? 0;
+    });
+    if (this.view.kind === "unified") messages.sort(byDate);
+    if (q) {
+      messages = mergeLists(this.messages, messages);
+      total = messages.length;
+    }
+    this.messages = messages;
+    this.total = total;
+    this.listErrors = errors;
+    this.loadingList = false;
+    this.searchingServer = false;
+    this.loadTriageFor(messages);
+    // with nothing in the list the reason is written there
+    if (messages.length && this.listTrouble.length) {
+      this.notify(q ? t("Server search failed: {0}", this.troubleText) : this.troubleText, "error");
+    }
+  }
+
+  /** `listTrouble` in words: a line for each account, named if the list has several. */
+  get troubleText(): string {
+    return this.listTrouble.map(({ account, why }) => this.errorOf(account.id, why)).join("\n");
+  }
+  private errorOf(account: string, why: string) {
+    return this.view.kind === "unified" ? `${this.account(account)?.email ?? account}: ${why}` : why;
+  }
+
+  /** The folders the current view is made of, and how many messages are asked of each at a time. */
+  private listParts(): { parts: { id: string; path: string }[]; size: number } {
+    const { view } = this;
+    if (view.kind === "folder") return { parts: [{ id: view.account, path: view.path }], size: PAGE };
+    return { parts: this.unifiedAccounts().map((a) => ({ id: a.id, path: this.roleFolder(a.id, "inbox")!.path })), size: UNIFIED_PAGE };
+  }
+  private shownOf(account: string) {
+    return this.messages.filter((m) => m.account === account);
+  }
+
+  /** The next messages of a folder: from the server or, if it does not answer, those saved here. */
+  private async nextPage(account: string, path: string, offset: number, limit: number): Promise<MessagePage> {
+    const saved = async () => {
+      const page = await api.cachedMessages(account, path, offset, limit).catch(() => null);
+      return page?.messages.length ? page : null;
+    };
+    // a server that did not answer just now would make every page wait
+    const known = this.listErrors[account] ? await saved() : null;
+    if (known) return known;
+    try {
+      return await api.listMessages(account, path, offset, limit);
     } catch (e) {
-      if (token === this.listToken) this.notify(q && fromCache ? t("Server search failed: {0}", errorText(e)) : errorText(e), "error");
-    } finally {
-      if (token === this.listToken) {
-        this.loadingList = false;
-        this.searchingServer = false;
-      }
+      const page = await saved();
+      if (page) return page;
+      throw e;
     }
   }
 
@@ -650,48 +860,49 @@ class AppState {
     if (this.search || this.loadingList || this.messages.length >= this.total) return;
     this.loadingList = true;
     const token = this.listToken;
-    try {
-      let more: MessageSummary[] = [];
-      if (this.view.kind === "folder") {
-        const page = await api.listMessages(this.view.account, this.view.path, this.messages.length, PAGE);
-        more = page.messages;
-      } else {
-        const accs = this.unifiedAccounts().filter((a) => {
-          const c = this.cursors[a.id];
-          return c && c.offset < c.total;
-        });
-        const pages = await Promise.allSettled(
-          accs.map((a) => api.listMessages(a.id, this.roleFolder(a.id, "inbox")!.path, this.cursors[a.id].offset, UNIFIED_PAGE)),
-        );
-        pages.forEach((p, i) => {
-          if (p.status === "fulfilled") {
-            more.push(...p.value.messages);
-            this.cursors[accs[i].id].offset += p.value.messages.length;
-          }
-        });
-      }
-      if (token !== this.listToken) return;
-      const known = new Set(this.messages.map(msgKey));
-      const merged = [...this.messages, ...more.filter((m) => !known.has(msgKey(m)))];
-      if (this.view.kind === "unified") merged.sort(byDate);
-      this.messages = merged;
-      this.loadTriageFor(more);
-    } catch (e) {
-      this.notify(errorText(e), "error");
-    } finally {
-      this.loadingList = false;
-    }
+    const { parts, size } = this.listParts();
+    // as many as are in the list: what was moved away meanwhile is not there any more on the server either
+    const next = parts.map((p) => ({ ...p, offset: this.shownOf(p.id).length })).filter((p) => p.offset < (this.totals[p.id] ?? 0));
+    const pages = await Promise.allSettled(next.map((p) => this.nextPage(p.id, p.path, p.offset, size)));
+    if (token !== this.listToken) return; // another list meanwhile
+    this.loadingList = false;
+    const errors = pages.flatMap((p, i) => (p.status === "rejected" ? [this.errorOf(next[i].id, errorText(p.reason))] : []));
+    if (errors.length) this.notify(errors.join("\n"), "error");
+    const more = pages.flatMap((p) => (p.status === "fulfilled" ? p.value.messages : []));
+    const known = new Set(this.messages.map(msgKey));
+    const fresh = more.filter((m) => !known.has(msgKey(m)));
+    // nothing new: the same list, assigned again, would make the scroll ask again without end
+    if (!fresh.length) return;
+    const all = [...this.messages, ...fresh];
+    this.messages = this.view.kind === "unified" ? all.sort(byDate) : all;
+    this.loadTriageFor(fresh);
   }
 
-  async select(m: { account: string; folder: string; uid: number }) {
+  private deselect() {
+    this.selected = null;
+    this.message = null;
+    this.messageError = null;
+    this.thread = [];
+  }
+
+  async select(m: MessageRef) {
     const key = msgKey(m);
     this.selected = key;
+    this.messageError = null;
     this.loadingMessage = true;
-    this.thread = [];
+    // the previous message leaves at once only if this one is slow: moving
+    // quickly through the list does not flash
+    clearTimeout(this.staleTimer);
+    this.staleTimer = setTimeout(() => {
+      if (this.selected !== key || this.current) return;
+      this.message = null;
+      this.thread = [];
+    }, 150);
     try {
       const msg = await api.getMessage(m.account, m.folder, m.uid);
       if (this.selected !== key) return;
       this.message = msg;
+      this.thread = [];
       const s = this.messages.find((x) => msgKey(x) === key);
       if (s && !s.seen) {
         this.patchMessage(key, { seen: true });
@@ -700,7 +911,12 @@ class AppState {
       }
       this.loadThread(msg);
     } catch (e) {
-      this.notify(errorText(e), "error");
+      this.logError(errorText(e));
+      if (this.selected !== key) return;
+      // the reader says it in place of the message, with "Try again"
+      this.message = null;
+      this.thread = [];
+      this.messageError = errorText(e);
     } finally {
       if (this.selected === key) this.loadingMessage = false;
     }
@@ -891,9 +1107,7 @@ class AppState {
     this.total = Math.max(0, this.total - moving.length);
     this.clearPicked();
     if (!this.selected || keys.has(this.selected)) {
-      this.message = null;
-      this.selected = null;
-      this.thread = [];
+      this.deselect();
       const list = this.visibleMessages;
       const next = list[Math.min(Math.max(first, 0), list.length - 1)];
       if (next) this.select(next);
@@ -957,10 +1171,13 @@ class AppState {
     return this.messages.find((x) => msgKey(x) === msgKey(m));
   }
 
-  async toggleFlag(m: { account: string; folder: string; uid: number }) {
+  /** `to`: what a menu item says, whatever happened since the menu opened. */
+  async toggleFlag(m: MessageRef, to?: boolean) {
     const s = this.summary(m);
     const isOpen = this.message && msgKey(this.message) === msgKey(m);
-    const on = !(s?.flagged ?? (isOpen ? this.message!.flagged : false));
+    const is = s?.flagged ?? (isOpen ? this.message!.flagged : false);
+    const on = to ?? !is;
+    if (on === is) return;
     const key = msgKey(m);
     if (s) this.patchMessage(key, { flagged: on });
     if (isOpen) this.message = { ...this.message!, flagged: on };
@@ -973,16 +1190,20 @@ class AppState {
     }
   }
 
-  async toggleSeen(m: { account: string; folder: string; uid: number }) {
-    const s = this.summary(m);
-    if (!s) return;
-    const seen = !s.seen;
-    this.patchMessage(msgKey(m), { seen });
-    const f = this.folderOf(m.account, m.folder);
-    if (f) f.unread = Math.max(0, f.unread + (seen ? -1 : 1));
+  async toggleSeen(m: MessageRef, to?: boolean) {
+    // a message opened from its conversation is not in the list; open means read
+    const s = this.summary(m) ?? (this.current && msgKey(this.current) === msgKey(m) ? { seen: true } : null);
+    if (!s || s.seen === to) return;
+    const apply = (seen: boolean) => {
+      this.patchMessage(msgKey(m), { seen });
+      const f = this.folderOf(m.account, m.folder);
+      if (f) f.unread = Math.max(0, f.unread + (seen ? -1 : 1));
+    };
+    apply(!s.seen);
     try {
-      await api.setFlag(m.account, m.folder, m.uid, "seen", seen);
+      await api.setFlag(m.account, m.folder, m.uid, "seen", !s.seen);
     } catch (e) {
+      apply(s.seen);
       this.notify(errorText(e), "error");
     }
   }
@@ -1019,20 +1240,22 @@ class AppState {
     const idx = this.messages.findIndex((x) => msgKey(x) === key);
     const removed = this.messages[idx];
     this.messages = this.messages.filter((x) => msgKey(x) !== key);
-    this.total = Math.max(0, this.total - 1);
+    // a message opened from the conversation may not be in the list
+    if (removed) this.total--;
     if (this.selected === key) {
       const list = this.visibleMessages;
       const next = list[Math.min(Math.max(idx, 0), list.length - 1)];
-      this.message = null;
-      this.selected = null;
-      this.thread = [];
+      this.deselect();
       if (next) this.select(next);
     }
     try {
       await api.moveMessage(m.account, m.folder, m.uid, target);
       this.notify(done ?? t("Moved to “{0}”", this.folderOf(m.account, target)?.name ?? target));
     } catch (e) {
-      if (removed) this.messages = [...this.messages.slice(0, idx), removed, ...this.messages.slice(idx)];
+      if (removed) {
+        this.messages = [...this.messages.slice(0, idx), removed, ...this.messages.slice(idx)];
+        this.total++;
+      }
       this.notify(errorText(e), "error");
     }
   }

@@ -1,24 +1,32 @@
 <script lang="ts">
   import { app } from "#lib/state.svelte.js";
-  import { onDestroy } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import { api, errorText, type Outgoing } from "#lib/api.js";
   import { fileSize } from "#lib/format.js";
   import { prompts, rewriteModes, splitSubject, streamAi, type AiStream } from "#lib/ai.js";
   import { confirmNoSecrets, findSecrets } from "#lib/secrets.js";
+  import { press } from "#lib/keys.js";
+  import { inFront, modal } from "#lib/dialog.js";
   import Icon from "./Icon.svelte";
+  import AiSetup from "./AiSetup.svelte";
+  import ContextMenu from "./ContextMenu.svelte";
   import { t } from "#lib/i18n/index.js";
 
   let d = $derived(app.draft!);
   let showCc = $state(!!app.draft?.cc || !!app.draft?.bcc);
   let sending = $state(false);
   let aiPrompt = $state("");
-  let aiMode = $state<"idle" | "prompt" | "running">("idle");
-  let showRewrite = $state(false);
+  /** "setup": there is no AI to ask, and why */
+  let aiMode = $state<"idle" | "prompt" | "running" | "setup">("idle");
+  /** where the "Rewrite" menu is open */
+  let rewriteMenu = $state<{ x: number; y: number } | null>(null);
+  let sheet = $state<HTMLElement>();
   let backup: string | null = $state(null);
   let current: AiStream | null = null;
   let bodyEl = $state<HTMLTextAreaElement>();
   let promptEl = $state<HTMLInputElement>();
   let toEl = $state<HTMLInputElement>();
+  let ccEl = $state<HTMLInputElement>();
 
   let acc = $derived(app.account(d.account));
   let me = $derived(acc?.name || acc?.email || "");
@@ -67,8 +75,13 @@
     };
   }
 
-  async function saveDraft(silent = false) {
-    if (savingDraft || sending) return;
+  /** the draft being saved, if any: sending waits for it, or that copy would stay in Drafts */
+  let saving = Promise.resolve();
+  function saveDraft(silent = false) {
+    if (!savingDraft && !sending) saving = storeDraft(silent);
+    return saving;
+  }
+  async function storeDraft(silent: boolean) {
     savingDraft = true;
     const state = snapshot();
     try {
@@ -104,9 +117,11 @@
     api.removeAttachment(token).catch(() => {});
   }
 
-  $effect(() => {
-    // reply: cursor at the top of the body; new message: on the recipient
-    if (app.draft?.to) {
+  // Reply: cursor at the top of the body; new message: on the recipient. Only
+  // when the window opens: as an effect on `to` it ran again at the first letter
+  // typed there, and the rest of the address ended up in the body.
+  onMount(() => {
+    if (d.to) {
       bodyEl?.focus();
       bodyEl?.setSelectionRange(0, 0);
     } else toEl?.focus();
@@ -125,11 +140,17 @@
       .filter(Boolean);
 
   async function send() {
-    if (!d.to.trim() && !d.cc.trim() && !d.bcc.trim()) return app.notify(t("Add at least one recipient"), "error");
-    if (!confirmNoSecrets(`${d.subject}\n${d.body}`, t("the message"))) return;
+    // Ctrl+Enter again while it is leaving: the message would go out twice
+    if (sending) return;
+    if (!d.to.trim() && !d.cc.trim() && !d.bcc.trim()) {
+      toEl?.focus();
+      return app.notify(t("Add at least one recipient"), "error");
+    }
     if (totalSize > 25 * 1024 * 1024) return app.notify(t("Attachments exceed 25 MB"), "error");
+    if (!(await confirmNoSecrets(`${d.subject}\n${d.body}`, t("the message")))) return;
     sending = true;
     try {
+      await saving;
       await api.sendMessage(outgoing());
       const ctx = d.context;
       if (ctx && !ctx.draft && d.inReplyTo) api.setFlag(ctx.account, ctx.folder, ctx.uid, "answered", true).catch(() => {});
@@ -144,12 +165,19 @@
     }
   }
 
+  let saveButton = $state<HTMLButtonElement>();
+  let writingIn: HTMLElement | null = null;
   function close() {
-    if (dirty && (splitQuote(d.body).mine || d.subject || d.attachments.length)) {
-      closing = true;
-      return;
-    }
-    discard(false);
+    if (sending) return app.notify(t("The message is being sent…"));
+    const written = [d.to, d.cc, d.bcc, d.subject, splitQuote(d.body).mine].some((x) => x.trim()) || d.attachments.length;
+    if (!dirty || !written) return discard(false);
+    writingIn = document.activeElement as HTMLElement | null;
+    closing = true;
+    tick().then(() => saveButton?.focus());
+  }
+  function keepWriting() {
+    closing = false;
+    writingIn?.focus();
   }
 
   /** Closes the composer; `deleteServer` also deletes the draft saved on the server. */
@@ -172,7 +200,6 @@
   async function runAi(prompt: string, apply: (full: string) => void, quoted: string) {
     backup = d.body;
     aiMode = "running";
-    showRewrite = false;
     let out = "";
     d.body = quoted;
     // the body (with any quote) is updated at most once per frame
@@ -202,6 +229,16 @@
       current = null;
     }
   }
+
+  /** Runs an AI action, or says what is missing for it. */
+  async function withAi(go: () => void) {
+    if (await app.aiUsable()) go();
+    else aiMode = "setup";
+  }
+  // set up in the meantime (the settings open over this window)
+  $effect(() => {
+    if (aiMode === "setup" && app.aiReport().state === "available") aiMode = "idle";
+  });
 
   function writeWithAi() {
     const instruction = aiPrompt.trim();
@@ -234,20 +271,22 @@
   }
 
   function onKey(e: KeyboardEvent) {
-    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+    // the settings can be open over this window
+    if (e.defaultPrevented || !inFront(sheet)) return;
+    const how = press(e);
+    if (!how) return;
+    if (how === "command" && e.key === "Enter") {
       e.preventDefault();
       send();
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+    } else if (how === "command" && e.key.toLowerCase() === "s") {
       e.preventDefault();
       saveDraft();
     } else if (e.key === "Escape") {
       e.preventDefault();
-      if (closing) closing = false;
+      if (closing) keepWriting();
       else if (aiMode === "running") current?.cancel();
-      else if (aiMode === "prompt" || showRewrite) {
-        aiMode = "idle";
-        showRewrite = false;
-      } else close();
+      else if (aiMode !== "idle") aiMode = "idle";
+      else close();
     }
   }
 </script>
@@ -255,7 +294,7 @@
 <svelte:window onkeydown={onKey} />
 
 <div class="backdrop">
-  <div class="sheet" role="dialog" aria-label={t("New message")}>
+  <div class="sheet" bind:this={sheet} use:modal role="dialog" aria-modal="true" aria-label={t("New message")}>
     <header>
       <span class="title">{d.subject || t("New message")}</span>
       <span class="state">{savingDraft ? t("Saving…") : d.draftUid !== null && !dirty ? t("Draft saved") : ""}</span>
@@ -270,11 +309,11 @@
     </header>
 
     {#if closing}
-      <div class="closing">
+      <div class="closing" role="alert">
         <span>{t("Do you want to save this message as a draft?")}</span>
-        <button class="btn small" onclick={() => (closing = false)}>{t("Cancel")}</button>
+        <button class="btn small" onclick={keepWriting}>{t("Cancel")}</button>
         <button class="btn small danger" onclick={() => discard(true)}>{t("Delete")}</button>
-        <button class="btn small primary" onclick={saveAndClose}>{t("Save draft")}</button>
+        <button class="btn small primary" bind:this={saveButton} onclick={saveAndClose}>{t("Save draft")}</button>
       </div>
     {/if}
 
@@ -292,10 +331,10 @@
       <label class="frow">
         <span>{t("To:")}</span>
         <input bind:this={toEl} bind:value={d.to} />
-        {#if !showCc}<button class="cc-toggle" onclick={() => (showCc = true)}>{t("Cc/Bcc")}</button>{/if}
+        {#if !showCc}<button class="cc-toggle" onclick={() => ((showCc = true), tick().then(() => ccEl?.focus()))}>{t("Cc/Bcc")}</button>{/if}
       </label>
       {#if showCc}
-        <label class="frow"><span>Cc:</span><input bind:value={d.cc} /></label>
+        <label class="frow"><span>Cc:</span><input bind:this={ccEl} bind:value={d.cc} /></label>
         <label class="frow"><span>{t("Bcc:")}</span><input bind:value={d.bcc} /></label>
       {/if}
       <label class="frow"><span>{t("Subject:")}</span><input bind:value={d.subject} /></label>
@@ -311,7 +350,7 @@
           }}
         >
           <Icon name="sparkles" size={14} />
-          <input bind:this={promptEl} bind:value={aiPrompt} placeholder={d.inReplyTo ? t("How do you want to reply? E.g. “accept and suggest Thursday”") : t("Describe the email to write…")} />
+          <input bind:this={promptEl} bind:value={aiPrompt} aria-label={t("Instructions for the AI")} placeholder={d.inReplyTo ? t("How do you want to reply? E.g. “accept and suggest Thursday”") : t("Describe the email to write…")} />
           <button type="submit" class="btn primary small" disabled={!aiPrompt.trim()}>{t("Write")}</button>
         </form>
       {:else if aiMode === "running"}
@@ -319,28 +358,31 @@
           <span class="ai-gradient-text">{t("The assistant is writing…")}</span>
           <button class="btn small" onclick={() => current?.cancel()}>{t("Stop")}</button>
         </div>
+      {:else if aiMode === "setup"}
+        <AiSetup report={app.aiReport()} compact />
+        <button class="tb-btn" aria-label={t("Close")} onclick={() => (aiMode = "idle")}><Icon name="close" size={13} /></button>
       {:else}
         <button
           class="ai-chip"
-          onclick={() => {
-            aiMode = "prompt";
-            requestAnimationFrame(() => promptEl?.focus());
-          }}
+          onclick={() =>
+            withAi(() => {
+              aiMode = "prompt";
+              requestAnimationFrame(() => promptEl?.focus());
+            })}
         >
           <Icon name="sparkles" size={13} /> {t("Write with AI")}
         </button>
-        <div class="rw">
-          <button class="ai-chip" onclick={() => (showRewrite = !showRewrite)}>
-            {t("Rewrite")} <Icon name="chevronDown" size={12} />
-          </button>
-          {#if showRewrite}
-            <div class="menu">
-              {#each rewriteModes as r}
-                <button onclick={() => rewrite(r.how)}>{r.label}</button>
-              {/each}
-            </div>
-          {/if}
-        </div>
+        <button
+          class="ai-chip"
+          aria-haspopup="menu"
+          aria-expanded={!!rewriteMenu}
+          onclick={(e) => {
+            const r = e.currentTarget.getBoundingClientRect();
+            withAi(() => (rewriteMenu = { x: r.left, y: r.bottom + 4 }));
+          }}
+        >
+          {t("Rewrite")} <Icon name="chevronDown" size={12} />
+        </button>
         {#if backup !== null}
           <button
             class="ai-chip plain"
@@ -353,7 +395,7 @@
       {/if}
     </div>
 
-    <textarea bind:this={bodyEl} class="body" bind:value={d.body} readonly={aiMode === "running"} spellcheck="true"></textarea>
+    <textarea bind:this={bodyEl} class="body" bind:value={d.body} readonly={aiMode === "running"} aria-label={t("Message text")} spellcheck="true"></textarea>
 
     {#if d.attachments.length}
       <div class="files">
@@ -371,11 +413,15 @@
   </div>
 </div>
 
+{#if rewriteMenu}
+  <ContextMenu x={rewriteMenu.x} y={rewriteMenu.y} items={rewriteModes.map((r) => ({ label: r.label, action: () => rewrite(r.how) }))} onclose={() => (rewriteMenu = null)} />
+{/if}
+
 <style>
   .backdrop {
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.18);
+    background: var(--scrim);
     display: grid;
     place-items: center;
     z-index: 50;
@@ -469,11 +515,11 @@
     height: 100%;
   }
   .cc-toggle {
-    color: var(--text-3);
+    color: var(--text-2);
     font-size: 12px;
   }
   .cc-toggle:hover {
-    color: var(--accent);
+    color: var(--accent-text);
   }
   .ai-bar {
     display: flex;
@@ -492,6 +538,7 @@
     font-size: 12px;
     font-weight: 500;
     background: var(--bg-input);
+    box-shadow: inset 0 0 0 1px var(--separator-strong);
   }
   .ai-chip:hover {
     background: var(--bg-selected-muted);
@@ -501,31 +548,6 @@
   }
   .ai-chip.plain {
     color: var(--text-2);
-  }
-  .rw {
-    position: relative;
-  }
-  .menu {
-    position: absolute;
-    top: 30px;
-    left: 0;
-    z-index: 5;
-    min-width: 160px;
-    padding: 5px;
-    border-radius: 9px;
-    background: var(--bg-elevated);
-    box-shadow: var(--shadow-sheet);
-    display: flex;
-    flex-direction: column;
-  }
-  .menu button {
-    text-align: left;
-    padding: 5px 10px;
-    border-radius: 5px;
-  }
-  .menu button:hover {
-    background: var(--accent);
-    color: #fff;
   }
   .ai-input {
     flex: 1;
@@ -560,8 +582,8 @@
     font-size: 12px;
   }
   .state {
-    font-size: 11.5px;
-    color: var(--text-3);
+    font-size: 12px;
+    color: var(--text-2);
     white-space: nowrap;
   }
   .closing {
@@ -577,16 +599,12 @@
     flex: 1;
     font-weight: 500;
   }
-  .btn.danger {
-    color: var(--danger);
-  }
   .from {
     flex: 1;
     appearance: none;
     -webkit-appearance: none;
     cursor: pointer;
     border: 0;
-    outline: none;
     background: none;
     height: 100%;
     font: inherit;
@@ -618,8 +636,8 @@
   }
   .fsize,
   .ftotal {
-    color: var(--text-3);
-    font-size: 11px;
+    color: var(--text-2);
+    font-size: 12px;
     white-space: nowrap;
   }
   .ftotal.over {

@@ -71,8 +71,6 @@ struct PublicConfig {
     accounts: Vec<PublicAccount>,
     providers: Vec<AiProvider>,
     default_provider: Option<String>,
-    /// the only provider is the one added automatically at first launch
-    ai_auto: bool,
     ai_style: String,
     notifications: bool,
     /// bubblewrap usable to isolate AI CLIs
@@ -106,7 +104,6 @@ fn public_config() -> PublicConfig {
                     account: Account { fallback_password: None, ..a },
                 })
                 .collect(),
-            ai_auto: ai::auto_default(&cfg.providers).is_some(),
             providers: cfg.providers,
             default_provider: cfg.default_provider,
             ai_style: cfg.ai_style,
@@ -1063,6 +1060,13 @@ async fn ai_presets() -> Vec<ai::PresetInfo> {
     tauri::async_runtime::spawn_blocking(ai::presets).await.unwrap_or_default()
 }
 
+/// Whether each saved provider can work now, without running it. Only saved
+/// ones: a page must not be able to ask about any file on the computer.
+#[tauri::command]
+async fn ai_status() -> Res<Vec<ai::ProviderStatus>> {
+    blocking(|| Ok(config::load().providers.iter().map(ai::status).collect())).await
+}
+
 /// Interactive test of an already saved provider: shows stderr and lets the
 /// user answer the CLI (e.g. the sign-in code), always with the same
 /// isolation as real requests.
@@ -1230,6 +1234,7 @@ pub fn run() {
             oauth_set_microsoft,
             ai_run,
             ai_presets,
+            ai_status,
             ai_test,
             ai_input,
             ai_cancel,

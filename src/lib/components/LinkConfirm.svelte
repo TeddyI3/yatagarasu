@@ -1,16 +1,20 @@
 <script lang="ts">
   import { app } from "#lib/state.svelte.js";
   import { api, errorText } from "#lib/api.js";
+  import { inFront, modal } from "#lib/dialog.js";
+  import { press } from "#lib/keys.js";
   import { t } from "#lib/i18n/index.js";
   import Icon from "./Icon.svelte";
 
   let link = $derived(app.pendingLink!);
   let danger = $derived(link.warnings.length > 0);
   let openBtn = $state<HTMLButtonElement>();
+  let cancelBtn = $state<HTMLButtonElement>();
+  let sheet = $state<HTMLElement>();
 
   $effect(() => {
     // with warnings the default button becomes "Cancel"
-    if (!danger) openBtn?.focus();
+    (danger ? cancelBtn : openBtn)?.focus();
   });
 
   function close() {
@@ -27,24 +31,24 @@
   }
 </script>
 
-<svelte:window onkeydown={(e) => e.key === "Escape" && close()} />
+<svelte:window onkeydown={(e) => e.key === "Escape" && press(e) && inFront(sheet) && close()} />
 
 <div class="backdrop" role="presentation" onclick={(e) => e.target === e.currentTarget && close()}>
-  <div class="sheet" role="dialog" aria-label={t("Open link")}>
+  <div class="sheet" bind:this={sheet} use:modal role={danger ? "alertdialog" : "dialog"} aria-modal="true" aria-label={t("Open link")} aria-describedby="link-host link-why">
     <div class="icon" class:danger><Icon name={danger ? "junk" : "forward"} size={22} /></div>
     <h2>{danger ? t("This link may be deceptive") : t("Open the link in the browser?")}</h2>
-    <p class="host">{link.host}</p>
+    <p class="host" id="link-host">{link.host}</p>
     <p class="url">{link.url}</p>
     {#if danger}
-      <ul>
+      <ul id="link-why">
         {#each link.warnings as w}<li>{w}</li>{/each}
       </ul>
     {/if}
     <div class="actions">
       <button class="btn" onclick={copy}><Icon name="copy" size={13} /> {t("Copy")}</button>
       <span class="spacer"></span>
-      <button class="btn" onclick={close}>{t("Cancel")}</button>
-      <button bind:this={openBtn} class="btn" class:primary={!danger} class:danger-btn={danger} onclick={open}>
+      <button class="btn" bind:this={cancelBtn} onclick={close}>{t("Cancel")}</button>
+      <button bind:this={openBtn} class="btn" class:primary={!danger} class:danger onclick={open}>
         {danger ? t("Open anyway") : t("Open")}
       </button>
     </div>
@@ -55,7 +59,7 @@
   .backdrop {
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.18);
+    background: var(--scrim);
     display: grid;
     place-items: center;
     z-index: 70;
@@ -83,10 +87,10 @@
     display: grid;
     place-items: center;
     background: var(--accent-soft);
-    color: var(--accent);
+    color: var(--accent-on-soft);
   }
   .icon.danger {
-    background: color-mix(in srgb, var(--danger) 15%, transparent);
+    background: var(--danger-soft);
     color: var(--danger);
   }
   h2 {
@@ -101,7 +105,7 @@
   }
   .url {
     margin: 4px 0 0;
-    font: 11.5px ui-monospace, "JetBrains Mono", monospace;
+    font: 12px/17px var(--font-mono);
     color: var(--text-2);
     overflow-wrap: anywhere;
     max-height: 72px;
@@ -114,7 +118,7 @@
     margin: 12px 0 0;
     padding: 10px 12px 10px 28px;
     border-radius: 8px;
-    background: color-mix(in srgb, var(--danger) 10%, transparent);
+    background: var(--danger-soft);
     color: var(--danger);
     font-size: 12.5px;
   }
@@ -125,8 +129,5 @@
   }
   .spacer {
     flex: 1;
-  }
-  .danger-btn {
-    color: var(--danger);
   }
 </style>

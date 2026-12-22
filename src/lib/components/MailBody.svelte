@@ -3,6 +3,9 @@
   import { api, msgKey, type InlinePart } from "#lib/api.js";
   import Icon from "./Icon.svelte";
   import { t } from "#lib/i18n/index.js";
+  import { isDesigned, mailLook, mapAttribute, mapCss } from "#lib/mailstyle.js";
+  // the interface font, inlined: the email's frame only accepts fonts as data: (CSP)
+  import geistLatin from "../../../node_modules/@fontsource-variable/geist/files/geist-latin-wght-normal.woff2?inline";
 
   let {
     html,
@@ -33,8 +36,24 @@
   } = $props();
 
   let allowRemote = $state(false);
+  /** the user asked for the sender's own colors (a designed mail, dark theme) */
+  let original = $state(false);
+  $effect(() => {
+    html;
+    original = false;
+  });
+  // the frame follows the system's light/dark switch like the rest of the window
+  const darkQuery = matchMedia("(prefers-color-scheme: dark)");
+  let dark = $state(darkQuery.matches);
+  $effect(() => {
+    const onChange = (e: MediaQueryListEvent) => (dark = e.matches);
+    darkQuery.addEventListener("change", onChange);
+    return () => darkQuery.removeEventListener("change", onChange);
+  });
   let frame = $state<HTMLIFrameElement>();
-  let height = $state(200);
+  let height = $state(80);
+  /** the mail paints a ground of its own: it fills the frame up to rounded corners */
+  let ground = $state(false);
 
   // every new message starts again with remote content blocked, unless the
   // sender is trusted and the provider confirmed the message comes from them
@@ -85,14 +104,21 @@
   const REMOTE = /^\s*(https?:)?\/\//i;
   const REMOTE_CSS = /url\(\s*["']?\s*(https?:)?\/\/|@import\s+["']?\s*(https?:)?\/\//i;
 
+  /** color attributes of old-style HTML: bgcolor, <font color>, link colors, borders */
+  const COLOR_ATTRS = new Set(["bgcolor", "color", "text", "link", "vlink", "alink", "bordercolor"]);
+
   const DROP = "script,noscript,base,meta,iframe,frame,frameset,object,embed,applet,portal,link:not([rel~=stylesheet])";
+
+  /** dark theme: the mail's own colors are rewritten for it (src/lib/mailstyle.ts) */
+  let recolor = $derived(dark && !print && !original);
 
   /**
    * Pre-cleaning (defense in depth: scripts and requests are already blocked by sandbox + CSP).
    * DOMParser creates an inert document: no scripts, no network requests.
    */
   let prepared = $derived.by(() => {
-    if (!html) return { body: "", head: "", links: new Map<string, string[]>(), remote: false };
+    const mapping = recolor;
+    if (!html) return { open: "<html><body>", body: "", head: "", links: new Map<string, string[]>(), remote: false, look: { background: false, darkText: false } };
     // a single pass for all cids (before: one copy of the HTML per image)
     const urls = blobs;
     const markup = urls.size ? html.replace(/cid:([^"'\s)<>]+)/g, (m, id: string) => urls.get(id) ?? m) : html;
@@ -100,6 +126,10 @@
     doc.querySelectorAll(DROP).forEach((n) => n.remove());
     const links = new Map<string, string[]>();
     let remote = false;
+    // what carries color, to tell a designed mail from one a person wrote
+    const styles: string[] = [];
+    const fontColors: string[] = [];
+    let bgAttributes = 0;
     for (const el of doc.querySelectorAll("*")) {
       const tag = el.tagName;
       // backwards: attributes can be removed without copying the list
@@ -107,6 +137,12 @@
         const attr = el.attributes[i];
         const name = attr.name.toLowerCase();
         const value = attr.value;
+        if (name === "style") {
+          styles.push(value);
+          if (mapping) el.setAttribute("style", mapCss(value));
+        } else if (name === "bgcolor" || name === "background") bgAttributes++;
+        else if (name === "color" && tag === "FONT") fontColors.push(value);
+        if (mapping && name !== "style" && COLOR_ATTRS.has(name)) el.setAttribute(attr.name, mapAttribute(name, value));
         if (name.startsWith("on") || ((name === "href" || name === "src" || name === "action" || name === "formaction") && value.trim().toLowerCase().startsWith("javascript:"))) {
           el.removeAttribute(attr.name);
           continue;
@@ -119,7 +155,12 @@
           else if (name === "style") remote = REMOTE_CSS.test(value);
         }
       }
-      if (!remote && tag === "STYLE") remote = REMOTE_CSS.test(el.textContent ?? "");
+      if (tag === "STYLE") {
+        const css = el.textContent ?? "";
+        styles.push(css);
+        if (!remote) remote = REMOTE_CSS.test(css);
+        if (mapping) el.textContent = mapCss(css);
+      }
       if (el.tagName === "A" && el.getAttribute("href")) {
         el.setAttribute("target", "_blank");
         el.setAttribute("rel", "noopener noreferrer");
@@ -128,7 +169,10 @@
         if (label) links.set(href, [...(links.get(href) ?? []), label]);
       }
     }
-    return { body: doc.body?.innerHTML ?? "", head: doc.head?.innerHTML ?? "", links, remote };
+    // <html> and <body> keep their attributes: a light text may count on the
+    // dark ground set there, a right-to-left mail on its direction
+    const shell = [doc.documentElement, doc.body].map((el) => (el.cloneNode(false) as HTMLElement).outerHTML.replace(/<\/\w+>$/, ""));
+    return { open: shell[0], body: shell[1] + doc.body.innerHTML, head: doc.head.innerHTML, links, remote, look: mailLook({ styles, bgAttributes, fontColors }) };
   });
 
   // visible texts of the links of the current message, for the anti-phishing warning
@@ -136,32 +180,107 @@
     if (!print) app.linkLabels = prepared.links;
   });
 
+  /** height of the frame's sideways scrollbar */
+  const SCROLLBAR = 10;
+  /** a mail wider than the reader is shrunk to fit down to this scale; past it, it scrolls sideways */
+  const SMALLEST = 0.7;
+
+  /** a PDF export keeps a light paper; on screen the mail takes the app's theme */
+  let paper = $derived(print);
+  let designed = $derived(isDesigned(prepared.look));
+
   let srcdoc = $derived.by(() => {
-    // wait for the inline images: a single load of the iframe
-    if (!html || !ready) return "";
+    if (!html) return "";
+    const scheme = !paper && !original && dark ? "dark" : "light";
+    // wait for the inline images: a single load of the iframe. The empty frame
+    // declares its theme too, or it would show as a white sheet meanwhile.
+    if (!ready) return `<!doctype html><html style="color-scheme:${scheme}">`;
     const img = allowRemote ? "data: blob: https: http:" : "data: blob:";
-    return `<!doctype html><html><head><meta charset="utf-8">
+    // the app's colors, read from its variables (they change with the theme)
+    const css = getComputedStyle(document.documentElement);
+    const v = (name: string, fallback: string) => css.getPropertyValue(name).trim() || fallback;
+    const c = paper || original
+      ? { fg: "#1d1d1f", muted: "#555", line: "#c7c7cc", link: "#0057b8" }
+      : { fg: v("--text", "#1d1d1f"), muted: v("--text-2", "#555"), line: v("--separator-strong", "#c7c7cc"), link: v("--accent-text", "#0057b8") };
+    // no background here: the card or the paper shows through, unless the mail sets its own
+    return `<!doctype html>${prepared.open}<head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${img}; style-src 'unsafe-inline'; font-src data:; media-src 'none'; form-action 'none'; base-uri 'none'">
 <base target="_blank">
 <style>
-  html,body{margin:0;padding:0;background:#fff;color:#1d1d1f}
-  body{font:14px/1.5 -apple-system,"Geist","Segoe UI",system-ui,sans-serif;padding:4px 2px;overflow-wrap:anywhere}
+  @font-face{font-family:"Geist";font-weight:100 900;font-display:block;src:url(${geistLatin}) format("woff2-variations")}
+  html{color-scheme:${scheme};overflow-y:hidden}
+  html:root,html:root>body{height:auto!important;min-height:0!important;max-height:none!important}
+  html,body{margin:0;padding:0;color:${c.fg}}
+  body{font:14px/22px "Geist",-apple-system,"Segoe UI",system-ui,sans-serif;padding:4px 2px;overflow-wrap:anywhere}
+  :where([data-ground]) body{padding:12px 14px}
   img{max-width:100%;height:auto}
   table{max-width:100%}
-  blockquote{margin:0 0 0 4px;padding-left:12px;border-left:2px solid #c7c7cc;color:#555}
-  a{color:#0068da}
+  blockquote{margin:0 0 0 4px;padding-left:12px;border-left:2px solid ${c.line};color:${c.muted}}
+  a{color:${c.link}}
+  hr{border:0;border-top:1px solid ${c.line}}
   pre{white-space:pre-wrap}
-</style>${prepared.head ?? ""}</head><body>${prepared.body}</body></html>`;
+  ::-webkit-scrollbar{height:${SCROLLBAR}px}
+  ::-webkit-scrollbar-track{background:transparent}
+  ::-webkit-scrollbar-thumb{background:${c.line} padding-box;border:3px solid transparent;border-radius:${SCROLLBAR}px}
+</style>${prepared.head}</head>${prepared.body}</body></html>`;
   });
+
+  // An email has no window of its own. A height taken from it ("100vh", or 100% on the body, see
+  // the style above) would be the frame's, which follows the email's, which follows the frame's…
+  // and the message would grow for ever. The content decides; elsewhere the units count as in a
+  // window 600 px high.
+  const HAS_WINDOW_UNIT = /\d[dsl]?v(?:h|b|min|max)\b/i;
+  const WINDOW_UNIT = /(^|[^\d.])([\d.]+)[dsl]?v(?:h|b|min|max)\b/gi;
+  function forgetWindow(doc: Document) {
+    const fix = (style: CSSStyleDeclaration) => {
+      for (const name of Array.from({ length: style.length }, (_, i) => style[i])) {
+        const value = style.getPropertyValue(name);
+        const free = value.replace(WINDOW_UNIT, (_, before: string, n: string) => `${before}${Number(n) * 6}px`);
+        if (free === value) continue;
+        if (/^(min-|max-)?(height|block-size)$/.test(name)) style.removeProperty(name);
+        else style.setProperty(name, free, style.getPropertyPriority(name));
+      }
+    };
+    const walk = (rules: CSSRuleList) => {
+      for (const rule of rules) {
+        if ("style" in rule) fix(rule.style as CSSStyleDeclaration);
+        if ("cssRules" in rule) walk(rule.cssRules as CSSRuleList);
+      }
+    };
+    for (const sheet of doc.styleSheets) walk(sheet.cssRules);
+    for (const el of doc.querySelectorAll<HTMLElement>("[style]")) if (HAS_WINDOW_UNIT.test(el.getAttribute("style")!)) fix(el.style);
+  }
 
   // In WebKit the parent's listeners do not run in a sandboxed iframe without scripts:
   // the height is measured with ResizeObserver (which works), link clicks go
   // through target=_blank -> on_new_window in Rust -> confirmation in the UI (AUD-004).
   let observer: ResizeObserver | null = null;
   function handleLoad() {
+    const view = frame?.contentWindow;
     const doc = frame?.contentDocument;
-    if (!doc) return;
-    const measure = () => (height = Math.max(80, doc.documentElement.scrollHeight));
+    if (!view || !doc?.body) return;
+    const root = doc.documentElement;
+    if (HAS_WINDOW_UNIT.test(html!)) forgetWindow(doc);
+    ground = [doc.body, root].some((el) => !/^(transparent|rgba\(.*, 0\)|rgb\(255, 255, 255\))$/.test(view.getComputedStyle(el).backgroundColor));
+    root.toggleAttribute("data-ground", ground);
+    let width = 0;
+    /** how far down goes what is outside the flow (absolute positions), at this width */
+    let outside = 0;
+    const measure = () => {
+      if (!frame) return;
+      // The size of the content itself: `scrollHeight` is never less than the
+      // frame, which WebKit resizes only at the next paint, so with it alone the
+      // frame would not shrink for a shorter mail.
+      doc.body.style.zoom = "";
+      let wide = root.scrollWidth;
+      // what sticks out covers the margin on that side: give it back
+      if (wide > root.clientWidth) wide += parseFloat(view.getComputedStyle(doc.body).paddingRight) || 0;
+      if (wide > root.clientWidth) doc.body.style.zoom = String(Math.max(SMALLEST, Math.floor((root.clientWidth / wide) * 1000) / 1000));
+      if (root.clientWidth !== width) [width, outside] = [root.clientWidth, 0];
+      const flow = root.offsetHeight;
+      if (root.scrollHeight > Math.max(root.clientHeight, flow)) outside = root.scrollHeight;
+      height = Math.max(24, flow, outside) + (root.scrollWidth > root.clientWidth ? SCROLLBAR : 0);
+    };
     measure();
     observer?.disconnect();
     // at most one measurement per frame (images that load change it often)
@@ -174,7 +293,7 @@
         measure();
       });
     });
-    observer.observe(doc.documentElement);
+    observer.observe(root);
     if (print) afterImages(doc).then(() => requestAnimationFrame(() => (measure(), onrendered?.())));
   }
 
@@ -227,7 +346,14 @@
       {/if}
     </div>
   {/if}
-  <div class="paper">
+  {#if designed && dark && !print}
+    <div class="colors">
+      <button class="tb-btn" onclick={() => (original = !original)} title={original ? t("Show the message in the app's colors") : t("Show the colors the sender chose")}>
+        <Icon name="palette" size={13} />{original ? t("Match theme") : t("Original colors")}
+      </button>
+    </div>
+  {/if}
+  <div class="frame" class:paper class:original class:ground>
     <iframe
       bind:this={frame}
       title={t("Message content")}
@@ -261,8 +387,8 @@
     padding: 8px 12px;
     margin-bottom: 14px;
     border-radius: 9px;
-    background: var(--bg-input);
-    color: var(--text-2);
+    background: var(--bg-selected-muted);
+    color: var(--text);
     font-size: 12px;
   }
   .banner span {
@@ -272,15 +398,36 @@
     height: 24px;
     font-size: 12px;
   }
-  .paper {
+  .colors {
+    display: flex;
+    justify-content: flex-end;
+    margin: -6px 0 6px;
+  }
+  .colors .tb-btn {
+    height: 24px;
+    font-size: 12px;
+    font-weight: 500;
+  }
+  /* the sender's own colors, or a PDF export: on a light paper of their own */
+  .frame.original,
+  .frame.paper {
     background: #fff;
     border-radius: 8px;
-    padding: 4px 6px;
+    padding: 12px 14px;
+  }
+  .frame.ground {
+    border-radius: 8px;
+    padding: 0;
+    overflow: hidden;
   }
   iframe {
     display: block;
     width: 100%;
     border: 0;
+    background: transparent;
+  }
+  .paper iframe,
+  .original iframe {
     background: #fff;
   }
   .plain {
@@ -296,6 +443,6 @@
     color: var(--text-2);
   }
   a {
-    color: var(--accent);
+    color: var(--accent-text);
   }
 </style>

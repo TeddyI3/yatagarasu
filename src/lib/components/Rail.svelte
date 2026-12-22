@@ -10,25 +10,22 @@
   let accounts = $derived(app.accounts.filter((a) => a.hasSecret));
   let multi = $derived(accounts.length > 1);
 
-  /** The account's own colour if the user chose one, else one of the six account marks. */
-  function color(id: string, i: number) {
-    return app.colors[id] ?? `var(--acct-${(i % 6) + 1})`;
-  }
-  /** Text on a colour the user chose: dark on light colours, white on dark ones. */
-  function ink(id: string) {
-    const c = app.colors[id];
-    if (!c) return "var(--acct-ink)";
-    const n = parseInt(c.slice(1, 7), 16);
-    const lum = (0.2126 * ((n >> 16) & 255) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255)) / 255;
-    return lum > 0.6 ? "#111" : "#fff";
-  }
   function unread(id: string) {
     return app.roleFolder(id, "inbox")?.unread ?? 0;
+  }
+  const withUnread = (name: string, n: number) => (n ? `${name}, ${t("{0} unread", n)}` : name);
+
+  /** Limits the window to an account, or goes back to all; with one account only, its Inbox. */
+  function pick(id: string) {
+    if (multi) return app.setScope(app.scope === id ? null : id);
+    app.setMode("mail");
+    const inbox = app.roleFolder(id, "inbox");
+    if (inbox) app.openView({ kind: "folder", account: id, path: inbox.path });
   }
 </script>
 
 <nav class="rail" aria-label={t("Apps and accounts")}>
-  <button class="app" class:on={app.mode === "mail"} aria-label={t("Mail")} aria-current={app.mode === "mail" ? "page" : undefined} title={t("Mail (Ctrl+1)")} onclick={() => app.setMode("mail")}>
+  <button class="app" class:on={app.mode === "mail"} aria-label={withUnread(t("Mail"), app.unreadInbox)} aria-current={app.mode === "mail" ? "page" : undefined} title={t("Mail (Ctrl+1)")} onclick={() => app.setMode("mail")}>
     <Icon name="envelope" size={18} />
     {#if app.mode !== "mail" && app.unreadInbox > 0}<span class="dot" aria-hidden="true"></span>{/if}
   </button>
@@ -43,16 +40,17 @@
         <Icon name="layers" size={16} />
       </button>
     {/if}
-    {#each accounts as a, i (a.id)}
+    {#each accounts as a (a.id)}
+      {@const mark = app.markOf(a.id)}
       <button
         class="acct"
         class:on={app.scope === a.id || !multi}
-        aria-pressed={app.scope === a.id}
-        aria-label={a.name || a.email}
-        title={multi ? t("Only {0} — {1}", a.name || a.email, a.email) : a.email}
-        style:--c={color(a.id, i)}
-        style:color={ink(a.id)}
-        onclick={() => multi && app.setScope(app.scope === a.id ? null : a.id)}
+        aria-pressed={multi ? app.scope === a.id : undefined}
+        aria-label={withUnread(a.name || a.email, unread(a.id))}
+        title={multi ? t("Only {0} — {1}", a.name || a.email, a.email) : t("Inbox — {0}", a.email)}
+        style:--c={mark.color}
+        style:color={mark.ink}
+        onclick={() => pick(a.id)}
       >
         {(a.name || a.email).trim().charAt(0).toUpperCase()}
         {#if app.scope !== a.id && unread(a.id) > 0}<span class="dot" aria-hidden="true"></span>{/if}
@@ -72,9 +70,9 @@
   </button>
   <button
     class="tool"
-    aria-label={app.sidebar.mini ? t("Show sidebar") : t("Hide sidebar")}
-    aria-expanded={!app.sidebar.mini}
-    title={app.sidebar.mini ? t("Show sidebar (Ctrl+B)") : t("Hide sidebar (Ctrl+B)")}
+    aria-label={app.sidebarShown ? t("Hide sidebar") : t("Show sidebar")}
+    aria-expanded={app.sidebarShown}
+    title={app.sidebarShown ? t("Hide sidebar (Ctrl+B)") : t("Show sidebar (Ctrl+B)")}
     onclick={() => app.toggleSidebar()}
   >
     <Icon name="sidebar" size={17} />

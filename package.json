@@ -10,7 +10,8 @@
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "check:watch": "svelte-check --tsconfig ./tsconfig.json --watch",
     "tauri": "tauri",
-    "test": "node --test tests/"
+    "test": "node --test tests/",
+    "test:ui": "node tests/ui/run.mjs"
   },
   "license": "MIT",
   "dependencies": {

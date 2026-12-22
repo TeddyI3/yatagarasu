@@ -3,6 +3,8 @@
   import { app } from "#lib/state.svelte.js";
   import { errorText } from "#lib/api.js";
   import { cal, hm, parseYmd, ymd } from "#lib/calendar.svelte.js";
+  import { inFront, modal } from "#lib/dialog.js";
+  import { press } from "#lib/keys.js";
   import Icon from "./Icon.svelte";
   import { t } from "#lib/i18n/index.js";
 
@@ -24,8 +26,12 @@
   let saving = $state(false);
   let error = $state("");
   let titleInput = $state<HTMLInputElement>();
+  let sheet = $state<HTMLElement>();
 
   onMount(() => titleInput?.focus());
+
+  const now = () => JSON.stringify([title, location, notes, allDay, calendarUrl, sDate, sTime, eDate, eTime, repeat]);
+  const opened = now();
 
   const toDate = (date: string, time: string) => {
     const base = parseYmd(date);
@@ -82,15 +88,29 @@
     }
   }
 
-  function close() {
+  async function close() {
+    if (saving) return;
+    if (now() !== opened) {
+      const ok = await app.ask({
+        title: existing ? t("Discard the changes?") : t("Discard this event?"),
+        text: existing ? t("What you changed in “{0}” is not saved yet.", existing.title) : t("The new event is not saved yet."),
+        ok: t("Discard"),
+        cancel: t("Keep editing"),
+        danger: true,
+      });
+      if (!ok) return;
+    }
     cal.editing = null;
   }
 
   function onKey(e: KeyboardEvent) {
+    if (e.defaultPrevented || !inFront(sheet)) return;
+    const how = press(e);
+    if (!how) return;
     if (e.key === "Escape") {
       e.preventDefault();
       close();
-    } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+    } else if (e.key === "Enter" && how === "command") {
       e.preventDefault();
       save();
     }
@@ -116,82 +136,82 @@
 <svelte:window onkeydown={onKey} />
 
 <div class="backdrop" role="presentation" onclick={(e) => e.target === e.currentTarget && close()}>
-  <form
-    class="sheet"
-    aria-label={existing ? t("Edit event") : t("New event")}
-    onsubmit={(e) => {
-      e.preventDefault();
-      save();
-    }}
-  >
-    <input class="title-input" bind:this={titleInput} bind:value={title} placeholder={t("New event")} aria-label={t("Title")} />
+  <div class="sheet" bind:this={sheet} use:modal role="dialog" aria-modal="true" aria-label={existing ? t("Edit event") : t("New event")}>
+    <form
+      onsubmit={(e) => {
+        e.preventDefault();
+        save();
+      }}
+    >
+      <input class="title-input" bind:this={titleInput} bind:value={title} placeholder={t("New event")} aria-label={t("Title")} />
 
-    <div class="grid">
-      <span class="k">{t("Calendar")}</span>
-      <select class="field" bind:value={calendarUrl} disabled={!!existing} aria-label={t("Calendar")}>
-        {#each calendars as c (c.url)}
-          <option value={c.url}>{c.name} — {accountLabel(c.account)}</option>
-        {/each}
-      </select>
+      <div class="grid">
+        <span class="k">{t("Calendar")}</span>
+        <select class="field" bind:value={calendarUrl} disabled={!!existing} aria-label={t("Calendar")}>
+          {#each calendars as c (c.url)}
+            <option value={c.url}>{c.name} — {accountLabel(c.account)}</option>
+          {/each}
+        </select>
 
-      <span class="k"></span>
-      <label class="check">
-        <input type="checkbox" bind:checked={allDay} onchange={toggleAllDay} /> {t("All day")}
-      </label>
+        <span class="k"></span>
+        <label class="check">
+          <input type="checkbox" bind:checked={allDay} onchange={toggleAllDay} /> {t("All day")}
+        </label>
 
-      <span class="k">{t("Start")}</span>
-      <div class="when">
-        <input class="field" type="date" bind:value={sDate} onchange={startChanged} aria-label={t("Start date")} />
-        {#if !allDay}<input class="field time" type="time" bind:value={sTime} onchange={startChanged} aria-label={t("Start time")} />{/if}
+        <span class="k">{t("Start")}</span>
+        <div class="when">
+          <input class="field" type="date" bind:value={sDate} onchange={startChanged} aria-label={t("Start date")} />
+          {#if !allDay}<input class="field time" type="time" bind:value={sTime} onchange={startChanged} aria-label={t("Start time")} />{/if}
+        </div>
+
+        <span class="k">{t("End")}</span>
+        <div class="when">
+          <input class="field" type="date" bind:value={eDate} aria-label={t("End date")} />
+          {#if !allDay}<input class="field time" type="time" bind:value={eTime} aria-label={t("End time")} />{/if}
+        </div>
+
+        <span class="k">{t("Repeat")}</span>
+        <select class="field" bind:value={repeat} aria-label={t("Repeat")}>
+          {#if existing?.recurring}<option value={null}>{t("As now (existing series)")}</option>{/if}
+          {#if existing && !existing.recurring}<option value={null}>{t("Never")}</option>{:else}<option value="">{t("Never")}</option>{/if}
+          <option value="DAILY">{t("Every day")}</option>
+          <option value="WEEKLY">{t("Every week")}</option>
+          <option value="MONTHLY">{t("Every month")}</option>
+          <option value="YEARLY">{t("Every year")}</option>
+          {#if existing?.recurring}<option value="">{t("Stop repeating")}</option>{/if}
+        </select>
+
+        <span class="k">{t("Location")}</span>
+        <input class="field" bind:value={location} placeholder={t("Add a location")} aria-label={t("Location")} />
+
+        <span class="k top">{t("Notes")}</span>
+        <textarea class="field notes" bind:value={notes} placeholder={t("Add notes")} aria-label={t("Notes")}></textarea>
       </div>
 
-      <span class="k">{t("End")}</span>
-      <div class="when">
-        <input class="field" type="date" bind:value={eDate} aria-label={t("End date")} />
-        {#if !allDay}<input class="field time" type="time" bind:value={eTime} aria-label={t("End time")} />{/if}
-      </div>
-
-      <span class="k">{t("Repeat")}</span>
-      <select class="field" bind:value={repeat} aria-label={t("Repeat")}>
-        {#if existing?.recurring}<option value={null}>{t("As now (existing series)")}</option>{/if}
-        {#if existing && !existing.recurring}<option value={null}>{t("Never")}</option>{:else}<option value="">{t("Never")}</option>{/if}
-        <option value="DAILY">{t("Every day")}</option>
-        <option value="WEEKLY">{t("Every week")}</option>
-        <option value="MONTHLY">{t("Every month")}</option>
-        <option value="YEARLY">{t("Every year")}</option>
-        {#if existing?.recurring}<option value="">{t("Stop repeating")}</option>{/if}
-      </select>
-
-      <span class="k">{t("Location")}</span>
-      <input class="field" bind:value={location} placeholder={t("Add a location")} aria-label={t("Location")} />
-
-      <span class="k top">{t("Notes")}</span>
-      <textarea class="field notes" bind:value={notes} placeholder={t("Add notes")} aria-label={t("Notes")}></textarea>
-    </div>
-
-    {#if existing?.recurring}
-      <p class="hint"><Icon name="repeat" size={12} /> {t("Changes apply to the whole series.")}</p>
-    {/if}
-    {#if invalid || error}<p class="error">{error || invalid}</p>{/if}
-
-    <div class="actions">
-      {#if existing}
-        <button type="button" class="btn danger" onclick={() => cal.remove(existing, existing.recurring)} title={existing.recurring ? t("Delete only this occurrence") : t("Delete")}>
-          <Icon name="trash" size={13} /> {existing.recurring ? t("Delete this one") : t("Delete")}
-        </button>
+      {#if existing?.recurring}
+        <p class="hint"><Icon name="repeat" size={12} /> {t("Changes apply to the whole series.")}</p>
       {/if}
-      <span class="spacer"></span>
-      <button type="button" class="btn" onclick={close}>{t("Cancel")}</button>
-      <button type="submit" class="btn primary" disabled={!!invalid || saving}>{saving ? t("Saving…") : t("Save")}</button>
-    </div>
-  </form>
+      {#if invalid || error}<p class="error" role="alert">{error || invalid}</p>{/if}
+
+      <footer class="actions">
+        {#if existing}
+          <button type="button" class="btn danger" onclick={() => cal.askRemove(existing, existing.recurring)} title={existing.recurring ? t("Delete only this occurrence") : t("Delete")}>
+            <Icon name="trash" size={13} /> {existing.recurring ? t("Delete this one") : t("Delete")}
+          </button>
+        {/if}
+        <span class="spacer"></span>
+        <button type="button" class="btn" onclick={close}>{t("Cancel")}</button>
+        <button type="submit" class="btn primary" disabled={!!invalid || saving}>{saving ? t("Saving…") : t("Save")}</button>
+      </footer>
+    </form>
+  </div>
 </div>
 
 <style>
   .backdrop {
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.18);
+    background: var(--scrim);
     display: grid;
     place-items: center;
     z-index: 70;
@@ -267,7 +287,7 @@
     align-items: center;
     gap: 6px;
     margin: 12px 0 0;
-    font-size: 11.5px;
+    font-size: 12px;
     color: var(--text-2);
   }
   .error {
@@ -283,8 +303,5 @@
   }
   .spacer {
     flex: 1;
-  }
-  .btn.danger {
-    color: var(--danger);
   }
 </style>

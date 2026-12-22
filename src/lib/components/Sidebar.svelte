@@ -8,6 +8,7 @@
   import { cal } from "#lib/calendar.svelte.js";
   import { t, tn } from "#lib/i18n/index.js";
   import { PALETTE } from "#lib/colors.js";
+  import { inkOn } from "#lib/ink.js";
   import ContextMenu, { type MenuItem } from "./ContextMenu.svelte";
 
   /** icon per role (where the role name is not already an icon) */
@@ -32,11 +33,6 @@
   function active(account: string, path: string) {
     return app.view.kind === "folder" && app.view.account === account && app.view.path === path;
   }
-
-  // default AI provider, shown only if the user chose it (issue #4)
-  const aiName = $derived(
-    app.config?.aiAuto ? null : app.config?.providers.find((p) => p.id === app.config?.defaultProvider)?.name ?? null,
-  );
 
   // ---------- right-click menus: mark as read, colours ----------
   let menu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null);
@@ -89,7 +85,7 @@
 
 <aside class="sidebar" aria-label={app.mode === "calendar" ? t("Calendars") : t("Mailboxes")}>
   <header>
-    {#if scoped && multi}<span class="scope-dot" style:background={app.colors[scoped.id] ?? `var(--acct-${(accounts.indexOf(scoped) % 6) + 1})`}></span>{/if}
+    {#if scoped && multi}<span class="scope-dot" style:background={app.markOf(scoped.id).color}></span>{/if}
     <div class="titles">
       <div class="title">{title}</div>
       <div class="subtitle" title={subtitle}>{subtitle}</div>
@@ -110,7 +106,7 @@
           {#if !scoped}<div class="section" title={acc.email}>{acc.name || acc.email}</div>{/if}
           {#each list as c (c.url)}
             <button class="row" onclick={() => cal.toggle(c.url)} aria-pressed={!cal.hidden[c.url]} title={c.readOnly ? t("{0} (read-only)", c.name) : c.name}>
-              <span class="box" class:off={cal.hidden[c.url]} style:--c={cal.colorOf(c.url)}>
+              <span class="box" class:off={cal.hidden[c.url]} style:--c={cal.colorOf(c.url)} style:--ink={inkOn(cal.colorOf(c.url))}>
                 {#if !cal.hidden[c.url]}<Icon name="check" size={11} stroke={2.4} />{/if}
               </span>
               <span class="label">{c.name}</span>
@@ -121,7 +117,7 @@
         {/if}
       {/each}
       {#if !cal.calendars.length && !cal.errors.length}
-        <div class="empty"><div class="spinner"></div></div>
+        <div class="empty">{#if cal.listed}{t("No calendars")}{:else}<div class="spinner"></div>{/if}</div>
       {/if}
     </nav>
   {:else}
@@ -132,10 +128,10 @@
     </button>
     <nav>
       {#if multi && !app.scope}
-        <button class="row" class:active={app.view.kind === "unified"} onclick={() => app.openView({ kind: "unified" })}>
+        <button class="row unified" class:active={app.view.kind === "unified"} aria-current={app.view.kind === "unified" ? "page" : undefined} onclick={() => app.openView({ kind: "unified" })}>
           <span class="ico"><Icon name="inbox" size={16} /></span>
           <span class="label">{t("All Inboxes")}</span>
-          {#if app.unreadInbox > 0}<span class="badge">{app.unreadInbox}</span>{/if}
+          {#if app.unreadInbox > 0}{@render badge(app.unreadInbox)}{/if}
         </button>
       {/if}
 
@@ -145,10 +141,10 @@
         {@const shut = folded(acc.id)}
         {#if multi && !app.scope}
           <button class="section toggle" title={acc.email} aria-expanded={!shut} onclick={() => app.toggleAccountFolded(acc.id)} oncontextmenu={(e) => accountMenu(e, acc.id)}>
-            <span class="acc-dot" style:background={app.colors[acc.id] ?? `var(--acct-${(accounts.indexOf(acc) % 6) + 1})`}></span>
+            <span class="acc-dot" style:background={app.markOf(acc.id).color}></span>
             <span class="label">{acc.name || acc.email}</span>
             <span class="chev" class:closed={shut}><Icon name="chevronDown" size={11} /></span>
-            {#if shut && accountUnread(acc.id) > 0}<span class="badge">{accountUnread(acc.id)}</span>{/if}
+            {#if shut && accountUnread(acc.id) > 0}{@render badge(accountUnread(acc.id))}{/if}
           </button>
         {/if}
         <!-- kept in the page while folded, so it can slide; inert takes it out of the Tab order -->
@@ -168,17 +164,16 @@
               {/each}
             {/if}
             {#if !fs.length}
-              <div class="empty"><div class="spinner"></div></div>
+              {#if app.folderErrors[acc.id]}
+                <div class="cal-error" title={app.folderErrors[acc.id]}>{t("Folders not loaded")}</div>
+              {:else}
+                <div class="empty"><div class="spinner"></div></div>
+              {/if}
             {/if}
           </div>
         </div>
       {/each}
     </nav>
-    <button class="row assistant" class:active={app.aiOpen} onclick={() => (app.aiOpen = !app.aiOpen)} title={t("Assistant (Ctrl+J)")}>
-      <span class="ico plain"><Icon name="sparkles" size={16} /></span>
-      <span class="label" title={aiName ? `${t("Default AI provider")}: ${aiName}` : undefined}>{t("Assistant")}</span>
-      <kbd>Ctrl J</kbd>
-    </button>
   {/if}
 </aside>
 
@@ -199,14 +194,19 @@
   <button
     class="row"
     class:active={active(account, path)}
+    aria-current={active(account, path) ? "page" : undefined}
     style:padding-left="{10 + depth * 14}px"
     onclick={() => app.openView({ kind: "folder", account, path })}
     oncontextmenu={(e) => folderMenu(e, account, path)}
   >
     <span class="ico" style:color={app.colorOf(account, path)}><Icon name={icon} size={16} /></span>
     <span class="label">{label}</span>
-    {#if unread > 0}<span class="badge">{unread}</span>{/if}
+    {#if unread > 0}{@render badge(unread)}{/if}
   </button>
+{/snippet}
+
+{#snippet badge(n: number)}
+  <span class="badge"><span aria-hidden="true">{n}</span><span class="sr-only">{t("{0} unread", n)}</span></span>
 {/snippet}
 
 <style>
@@ -370,6 +370,14 @@
   .row:hover {
     background: var(--bg-hover);
   }
+  /* inside the row: the pane scrolls and folds, and would cut a ring around it */
+  .row:focus-visible,
+  .toggle:focus-visible {
+    outline-offset: -2px;
+  }
+  .row.unified {
+    padding-left: 10px;
+  }
   .row.active {
     background: var(--bg-selected-muted);
     font-weight: 500;
@@ -390,11 +398,6 @@
     color: var(--text-2);
     font-variant-numeric: tabular-nums;
   }
-  .assistant {
-    padding-left: 10px;
-    margin-top: 6px;
-    color: var(--text-2);
-  }
   .box {
     width: 15px;
     height: 15px;
@@ -403,7 +406,7 @@
     display: grid;
     place-items: center;
     background: var(--c);
-    color: #fff;
+    color: var(--ink);
     border: 1.5px solid var(--c);
     flex-shrink: 0;
   }
@@ -415,7 +418,7 @@
     color: var(--text-3);
   }
   .cal-error {
-    font-size: 11px;
+    font-size: 12px;
     color: var(--danger);
     padding: 2px 10px 6px;
     overflow: hidden;

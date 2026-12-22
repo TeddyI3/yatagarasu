@@ -1,12 +1,14 @@
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { onMount } from "svelte";
   import { app } from "#lib/state.svelte.js";
   import { api, errorText, type Person } from "#lib/api.js";
-  import { cal, relativeTime, timeRange } from "#lib/calendar.svelte.js";
+  import { cal, eventDay, relativeTime, timeRange } from "#lib/calendar.svelte.js";
+  import { layer } from "#lib/dialog.js";
+  import { inkOn } from "#lib/ink.js";
   import { hostOf, labelsOf, linkify, mapsUrl, meetingLink, richText, safeHref, type Seg } from "#lib/richtext.js";
   import Icon from "./Icon.svelte";
   import RichText from "./RichText.svelte";
-  import { locale, t, tn } from "#lib/i18n/index.js";
+  import { t, tn } from "#lib/i18n/index.js";
 
   // when closing (Edit, Delete, write to…) the selection becomes null before
   // the popover disappears: the last one is kept, so derived values stay valid
@@ -16,27 +18,28 @@
   let calendar = $derived(cal.calendar(ev.calendar));
   let readOnly = $derived(calendar?.readOnly ?? true);
   let account = $derived(app.account(ev.account));
-  let confirmSeries = $state(false);
 
   let el = $state<HTMLElement>();
   let left = $state(0);
   let top = $state(0);
 
-  // next to the clicked point, always inside the window
-  async function place() {
-    left = sel.x + 12;
-    top = sel.y - 20;
-    await tick();
+  // next to the clicked point, always inside the window: also when it grows (the guests, the question about a series)
+  function place() {
     if (!el) return;
-    const r = el.getBoundingClientRect();
-    if (left + r.width > window.innerWidth - 10) left = Math.max(10, sel.x - r.width - 12);
-    if (top + r.height > window.innerHeight - 10) top = Math.max(10, window.innerHeight - r.height - 10);
-    top = Math.max(10, top);
+    const { offsetWidth: width, offsetHeight: height } = el;
+    const right = sel.x + 12;
+    left = right + width > window.innerWidth - 10 ? Math.max(10, sel.x - width - 12) : right;
+    top = Math.max(10, Math.min(sel.y - 20, window.innerHeight - height - 10));
   }
   $effect(() => {
-    void sel;
-    confirmSeries = false;
     place();
+    const sizes = new ResizeObserver(place);
+    sizes.observe(el!);
+    window.addEventListener("resize", place);
+    return () => {
+      sizes.disconnect();
+      window.removeEventListener("resize", place);
+    };
   });
 
   onMount(() => {
@@ -62,7 +65,11 @@
   });
   let when = $derived(relativeTime(ev, now));
   let showPeople = $state(false);
-
+  let cancelChoice = $state<HTMLButtonElement>();
+  $effect(() => {
+    if (cal.choosing) cancelChoice?.focus();
+    else if (document.activeElement === document.body) el?.focus();
+  });
 
   /** Link from the notes or the location: same confirmation as links in emails. */
   function open(seg: Seg, all: Seg[]) {
@@ -114,15 +121,14 @@
   });
   const label = (p: Person) => p.name || p.email || "";
 
-  let day = $derived(
-    new Date(ev.start).toLocaleDateString(locale, { weekday: "long", day: "numeric", month: "long", year: "numeric" }),
-  );
+  let day = $derived(eventDay(ev));
 </script>
 
-<div class="popover" bind:this={el} style:left="{left}px" style:top="{top}px" style:--c={cal.colorOf(ev.calendar)} role="dialog" aria-label={ev.title}>
+<!-- takes the focus: Enter edits, Delete deletes (App.svelte), Esc goes back to the event -->
+<div class="popover" bind:this={el} use:layer style:left="{left}px" style:top="{top}px" style:--c={cal.colorOf(ev.calendar)} style:--ink={inkOn(cal.colorOf(ev.calendar))} role="dialog" aria-label={ev.title}>
   <div class="head">
     <span class="bar"></span>
-    <h3>{ev.title}</h3>
+    <h2>{ev.title}</h2>
   </div>
 
   {#if join}
@@ -135,8 +141,8 @@
   <div class="row">
     <Icon name="clock" size={14} />
     <span>
-      <span class="day">{day}</span><br />{timeRange(ev)}
-      {#if when}<span class="rel" class:live={when.live}>{when.text}</span>{/if}
+      <span class="day">{day}</span><br />
+      <span class="hours">{timeRange(ev)}{#if when}<span class="rel" class:live={when.live}>{when.text}</span>{/if}</span>
     </span>
   </div>
   {#if ev.recurring}<div class="row muted"><Icon name="repeat" size={14} /><span>{t("Recurring event")}</span></div>{/if}
@@ -197,13 +203,14 @@
 
   {#if !readOnly}
     <div class="actions">
-      {#if confirmSeries}
+      {#if cal.choosing}
+        <p class="ask" role="alert">{t("Delete only this event or the whole series?")}</p>
         <button class="btn danger" onclick={() => cal.remove(ev, true)}>{t("Only this one")}</button>
         <button class="btn danger" onclick={() => cal.remove(ev, false)}>{t("Whole series")}</button>
         <span class="spacer"></span>
-        <button class="btn" onclick={() => (confirmSeries = false)}>{t("Cancel")}</button>
+        <button class="btn" bind:this={cancelChoice} onclick={() => (cal.choosing = false)}>{t("Cancel")}</button>
       {:else}
-        <button class="btn danger" onclick={() => (ev.recurring ? (confirmSeries = true) : cal.remove(ev, false))}>
+        <button class="btn danger" onclick={() => (ev.recurring ? (cal.choosing = true) : cal.askRemove(ev))}>
           <Icon name="trash" size={13} /> {t("Delete")}
         </button>
         <span class="spacer"></span>
@@ -244,7 +251,7 @@
     background: var(--c);
     flex-shrink: 0;
   }
-  h3 {
+  h2 {
     margin: 0;
     font-size: 15px;
     font-weight: 700;
@@ -287,8 +294,14 @@
     max-height: 200px;
     overflow-y: auto;
   }
+  .ask {
+    flex: 1 0 100%;
+    margin: 0;
+    font-weight: 500;
+  }
   .actions {
     display: flex;
+    flex-wrap: wrap;
     gap: 6px;
     margin-top: 12px;
   }
@@ -302,7 +315,7 @@
     border: 0;
     border-radius: 8px;
     background: var(--accent);
-    color: #fff;
+    color: var(--accent-fg);
     text-align: left;
     cursor: pointer;
   }
@@ -319,19 +332,21 @@
     font-size: 13px;
   }
   .join-text small {
-    font-size: 11px;
-    opacity: 0.85;
+    font-size: 12px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .hours {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 6px;
+  }
   .rel {
-    display: inline-block;
-    margin-left: 6px;
     padding: 0 6px;
     border-radius: 4px;
-    font-size: 11px;
-    background: var(--fill, rgba(127, 127, 127, 0.12));
+    font-size: 12px;
+    background: var(--bg-selected-muted);
     color: var(--text-2);
   }
   .rel.live {
@@ -343,10 +358,13 @@
     border: 0;
     padding: 0;
     background: none;
-    color: var(--accent);
+    color: var(--accent-text);
     font: inherit;
     cursor: pointer;
     text-align: left;
+  }
+  .people .linkish {
+    min-height: 24px;
   }
   .linkish:hover {
     text-decoration: underline;
@@ -354,18 +372,25 @@
   .row .linkish:not(.tally) {
     margin-left: 4px;
   }
+  /* lines of 24 px, easy to hit; the first one stays level with the icon */
   .people {
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    margin-top: -3px;
     min-width: 0;
+  }
+  .people > span {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 24px;
   }
   .people .linkish:not(.tally) {
     margin-left: 0;
   }
   .people ul {
     list-style: none;
-    margin: 4px 0 0;
+    margin: 0;
     padding: 0;
     max-height: 160px;
     overflow-y: auto;
@@ -374,7 +399,6 @@
     display: flex;
     align-items: center;
     gap: 7px;
-    padding: 2px 0;
   }
   .people li .linkish {
     overflow: hidden;
@@ -384,8 +408,8 @@
   }
   .st {
     margin-left: auto;
-    font-size: 11px;
-    color: var(--text-3);
+    font-size: 12px;
+    color: var(--text-2);
     flex-shrink: 0;
   }
   .dot {
@@ -396,18 +420,15 @@
     background: var(--text-3);
   }
   .dot.accepted {
-    background: #34c759;
+    background: var(--success);
   }
   .dot.declined {
     background: var(--danger);
   }
   .dot.tentative {
-    background: #ff9500;
+    background: var(--warning);
   }
   .spacer {
     flex: 1;
-  }
-  .btn.danger {
-    color: var(--danger);
   }
 </style>

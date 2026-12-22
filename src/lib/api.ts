@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { ProviderStatus } from "./aistate";
 import { t } from "./i18n";
 
 export type Security = "tls" | "starttls";
@@ -59,8 +60,6 @@ export interface Config {
   accounts: PublicAccount[];
   providers: AiProvider[];
   defaultProvider: string | null;
-  /** the only provider is the one added automatically at first launch: not shown as the user's choice */
-  aiAuto: boolean;
   aiStyle: string;
   notifications: boolean;
   sandboxAvailable: boolean;
@@ -349,6 +348,8 @@ export const api = {
   aiRun: (id: string, providerId: string | null, prompt: string) =>
     invoke<void>("ai_run", { id, providerId, prompt }),
   aiPresets: () => invoke<PresetInfo[]>("ai_presets"),
+  /** whether each saved provider can work now, without running it */
+  aiStatus: () => invoke<ProviderStatus[]>("ai_status"),
   aiTest: (id: string, providerId: string) => invoke<void>("ai_test", { id, providerId }),
   aiInput: (id: string, text: string) => invoke<void>("ai_input", { id, text }),
   aiCancel: (id: string) => invoke<void>("ai_cancel", { id }),

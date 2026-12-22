@@ -157,7 +157,7 @@ pub fn resolve_program(program: &str, path_var: &str) -> Option<PathBuf> {
     } else {
         path_var.split(':').map(|d| Path::new(d).join(program)).find(|p| p.is_file())
     }?;
-    std::fs::canonicalize(candidate).ok()
+    std::fs::canonicalize(candidate).ok().filter(|p| p.is_file())
 }
 
 /// Root of the installation of a program that lives in the home folder: the
@@ -200,6 +200,26 @@ pub struct Plan {
     pub program: PathBuf,
 }
 
+/// The extra folders the user allowed, as real paths; the error says which one is wrong.
+fn allowed(extra: &[String], home: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    for e in extra.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let p = expand_tilde(e, home);
+        let p = std::fs::canonicalize(&p).map_err(|_| tr!("Allowed folder does not exist: {0}", p.display()))?;
+        if p == home || p == Path::new("/") {
+            return Err(tr!("You cannot allow the whole home folder or the root: choose specific folders"));
+        }
+        out.push(p);
+    }
+    Ok(out)
+}
+
+/// Whether `plan` would accept these extra folders.
+pub fn check_allowed(extra: &[String]) -> Result<(), String> {
+    let home = home().ok_or_else(|| tr!("HOME is not set"))?;
+    allowed(extra, &home).map(drop)
+}
+
 /// Works out what to make visible to the program.
 pub fn plan(program: &str, path_var: &str, extra: &[String]) -> Result<Plan, String> {
     let home = home().ok_or_else(|| tr!("HOME is not set"))?;
@@ -227,12 +247,7 @@ pub fn plan(program: &str, path_var: &str, extra: &[String]) -> Result<Plan, Str
     }
     let mut binds_rw: Vec<PathBuf> = known_config(name).iter().map(|rel| home.join(rel)).filter(|p| p.exists()).collect();
     let protect: Vec<PathBuf> = protected_config(name).iter().map(|rel| home.join(rel)).filter(|p| p.exists()).collect();
-    for e in extra.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        let p = expand_tilde(e, &home);
-        let p = std::fs::canonicalize(&p).map_err(|_| tr!("Allowed folder does not exist: {0}", p.display()))?;
-        if p == home || p == Path::new("/") {
-            return Err(tr!("You cannot allow the whole home folder or the root: choose specific folders"));
-        }
+    for p in allowed(extra, &home)? {
         if !binds_rw.contains(&p) {
             binds_rw.push(p);
         }

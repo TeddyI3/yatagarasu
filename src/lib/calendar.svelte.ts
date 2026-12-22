@@ -71,11 +71,23 @@ class CalendarState {
   editing = $state<Editing | null>(null);
   /** event open in the details popover */
   selected = $state<{ ev: CalEvent; x: number; y: number } | null>(null);
+  /** the popover asks how much of a repeating event to delete */
+  choosing = $state(false);
+
+  /** Opens the details of an event next to a point. */
+  open(ev: CalEvent, x: number, y: number) {
+    this.choosing = false;
+    this.selected = { ev, x, y };
+  }
+  canEdit(ev: CalEvent) {
+    return !(this.calendar(ev.calendar)?.readOnly ?? true);
+  }
 
   /** events per month (key = month grid), to navigate without waiting */
   private cache = new Map<string, { at: number; events: CalEvent[] }>();
   private token = 0;
-  private listed = false;
+  /** the calendars have been asked for, and have arrived (there may be none) */
+  listed = $state(false);
 
   visible = $derived(this.events.filter((e) => !this.hidden[e.calendar]));
 
@@ -258,6 +270,17 @@ class CalendarState {
     await this.reload();
   }
 
+  /** Asks first: from here there is no way back. */
+  async askRemove(ev: CalEvent, onlyThis = false) {
+    const ok = await app.ask({
+      title: !ev.recurring ? t("Delete this event?") : onlyThis ? t("Delete only this event of the series?") : t("Delete the whole series?"),
+      text: `${ev.title}\n${eventDay(ev)}, ${timeRange(ev)}`,
+      ok: t("Delete"),
+      danger: true,
+    });
+    if (ok) await this.remove(ev, onlyThis);
+  }
+
   /** `onlyThis`: for a series deletes only this occurrence. */
   async remove(ev: CalEvent, onlyThis: boolean) {
     this.selected = null;
@@ -293,6 +316,11 @@ export function relativeTime(ev: CalEvent, now: number): { text: string; live: b
   if (days === 1) return { text: t("tomorrow"), live: false };
   if (days < 14) return { text: t("in {0} days", days), live: false };
   return null;
+}
+
+/** "Tuesday, 22 December 2026" */
+export function eventDay(ev: CalEvent) {
+  return new Date(ev.start).toLocaleDateString(locale, { weekday: "long", day: "numeric", month: "long", year: "numeric" });
 }
 
 /** "10:00 – 11:30", "All day", "24 – 26 Dec". */

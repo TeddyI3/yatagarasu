@@ -3,8 +3,11 @@
   // filtered as you type. Arrows move, Enter runs, Esc closes.
   import { tick } from "svelte";
   import { app, roleTitle } from "#lib/state.svelte.js";
+  import { cal } from "#lib/calendar.svelte.js";
   import { displayName } from "#lib/api.js";
   import { folderTree } from "#lib/folders.js";
+  import { modal } from "#lib/dialog.js";
+  import { press } from "#lib/keys.js";
   import { t } from "#lib/i18n/index.js";
   import Icon from "./Icon.svelte";
 
@@ -28,7 +31,7 @@
   let query = $state("");
   let active = $state(0);
   /** second step of "Move to folder": the folders of the message's account */
-  let moving = $state(app.paletteMode === "move" && !!app.message && !app.multi);
+  let moving = $state(app.paletteMode === "move" && !!app.target);
   let input = $state<HTMLInputElement>();
   let list = $state<HTMLElement>();
 
@@ -36,8 +39,10 @@
     app.paletteOpen = false;
     app.paletteMode = "all";
   };
-  let m = $derived(app.multi ? null : app.message);
-  let picked = $derived(app.multi);
+  // in the calendar the message is not on screen: nothing here acts on it
+  let mail = $derived(app.mode === "mail");
+  let m = $derived(mail ? app.target : null);
+  let picked = $derived(mail && app.multi);
   let accounts = $derived(app.accounts.filter((a) => a.hasSecret));
   let multiAccount = $derived(accounts.length > 1);
 
@@ -46,13 +51,15 @@
     if (m) {
       const msg = m;
       out.push(
-        { id: "reply", icon: "reply", label: t("Reply"), keys: ["Ctrl", "R"], run: () => app.reply(msg) },
-        { id: "replyall", icon: "replyAll", label: t("Reply All"), keys: ["Ctrl", "Shift", "R"], run: () => app.reply(msg, true) },
-        { id: "forward", icon: "forward", label: t("Forward"), keys: ["Ctrl", "Shift", "F"], run: () => app.forward(msg) },
-        { id: "archive", icon: "archive", label: t("Archive"), keys: ["E"], run: () => app.moveTo(msg, "archive") },
+        { id: "reply", icon: "reply", label: t("Reply"), keys: ["Ctrl", "R"], run: () => app.withFull(msg, (x) => app.reply(x)) },
+        { id: "replyall", icon: "replyAll", label: t("Reply All"), keys: ["Ctrl", "Shift", "R"], run: () => app.withFull(msg, (x) => app.reply(x, true)) },
+        { id: "forward", icon: "forward", label: t("Forward"), keys: ["Ctrl", "Shift", "F"], run: () => app.withFull(msg, (x) => app.forward(x)) },
+        { id: "archive", icon: "archive", label: t("verb|Archive"), keys: ["E"], run: () => app.moveTo(msg, "archive") },
         { id: "move", icon: "folder", label: t("Move to folder…"), keys: ["V"], stay: true, run: () => ((moving = true), (query = ""), (active = 0)) },
-        { id: "flag", icon: "flag", label: msg.flagged ? t("Unflag") : t("Flag"), keys: ["L"], run: () => app.toggleFlag(msg) },
-        { id: "unread", icon: "envelope", label: t("Mark as unread"), keys: ["U"], run: () => app.toggleSeen(msg) },
+        { id: "flag", icon: "flag", label: app.targetFlags?.flagged ? t("Unflag") : t("Flag"), keys: ["L"], run: () => app.toggleFlag(msg) },
+        app.targetFlags?.seen === false
+          ? { id: "unread", icon: "envelopeOpen", label: t("Mark as read"), keys: ["U"], run: () => app.toggleSeen(msg) }
+          : { id: "unread", icon: "envelope", label: t("Mark as unread"), keys: ["U"], run: () => app.toggleSeen(msg) },
         { id: "pdf", icon: "download", label: t("Export as PDF…"), keys: ["Ctrl", "P"], run: () => app.exportPdf([msg]) },
         { id: "delete", icon: "trash", label: t("Delete"), keys: ["Del"], run: () => app.moveTo(msg, "trash") },
       );
@@ -64,12 +71,23 @@
         { id: "delete", icon: "trash", label: t("Delete the selected messages"), keys: ["Del"], run: () => app.pickedMoveTo("trash") },
       );
     }
+    if (!mail)
+      out.push(
+        { id: "new-event", icon: "plus", label: t("New event"), keys: ["Ctrl", "N"], run: () => cal.newEvent() },
+        { id: "today", icon: "calendar", label: t("Go to today"), keys: ["T"], run: () => cal.today() },
+        { id: "day", icon: "calendar", label: t("Day view"), keys: ["D"], run: () => cal.setView("day") },
+        { id: "week", icon: "calendar", label: t("Week view"), keys: ["W"], run: () => cal.setView("week") },
+        { id: "month", icon: "calendar", label: t("Month view"), keys: ["M"], run: () => cal.setView("month") },
+        { id: "cal-refresh", icon: "refresh", label: t("Refresh the calendars"), keys: ["Ctrl", "R"], run: () => cal.load(true) },
+      );
     out.push(
-      { id: "compose", icon: "compose", label: t("New message"), keys: ["Ctrl", "N"], run: () => app.compose() },
-      { id: "assistant", icon: "sparkles", label: t("Open the assistant"), keys: ["Ctrl", "J"], run: () => (app.aiOpen = true) },
-      { id: "search", icon: "search", label: t("Search mail"), keys: ["Ctrl", "F"], run: () => document.querySelector<HTMLInputElement>(".list .sfield input")?.focus() },
+      { id: "compose", icon: "compose", label: t("New message"), keys: mail ? ["Ctrl", "N"] : undefined, run: () => app.compose() },
+      mail && app.aiOpen
+        ? { id: "assistant", icon: "sparkles", label: t("Close the assistant"), keys: ["Ctrl", "J"], run: () => (app.aiOpen = false) }
+        : { id: "assistant", icon: "sparkles", label: t("Open the assistant"), keys: mail ? ["Ctrl", "J"] : undefined, run: () => (app.setMode("mail"), (app.aiOpen = true)) },
+      { id: "search", icon: "search", label: t("Search mail"), keys: mail ? ["Ctrl", "F"] : undefined, run: () => app.focusSearch() },
       { id: "refresh", icon: "refresh", label: t("Check for new mail"), run: () => app.refreshAll() },
-      { id: "sidebar", icon: "sidebar", label: app.sidebar.mini ? t("Show sidebar") : t("Hide sidebar"), keys: ["Ctrl", "B"], run: () => app.toggleSidebar() },
+      { id: "sidebar", icon: "sidebar", label: app.sidebarShown ? t("Hide sidebar") : t("Show sidebar"), keys: ["Ctrl", "B"], run: () => app.toggleSidebar() },
       { id: "settings", icon: "gear", label: t("Settings"), keys: ["Ctrl", ","], run: () => (app.settingsOpen = true) },
     );
     return out;
@@ -134,7 +152,11 @@
       }));
   }
 
-  const match = (q: string, i: Item) => !q || `${i.label} ${i.hint ?? ""} ${i.also ?? ""}`.toLowerCase().includes(q);
+  /** every word typed, in any order */
+  const match = (q: string, i: Item) => {
+    const text = `${i.label} ${i.hint ?? ""} ${i.also ?? ""}`.toLowerCase();
+    return q.split(/\s+/).every((word) => text.includes(word));
+  };
 
   let groups = $derived.by((): Group[] => {
     const q = query.trim().toLowerCase();
@@ -161,6 +183,7 @@
   }
 
   function onKey(e: KeyboardEvent) {
+    if (!press(e)) return;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       if (!flat.length) return;
@@ -189,7 +212,7 @@
 <!-- the backdrop closes on click; the keyboard closes with Esc from the field -->
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <div class="backdrop" role="presentation" onclick={(e) => e.target === e.currentTarget && close()}>
-  <div class="palette" role="dialog" aria-modal="true" aria-label={t("Command palette")}>
+  <div class="palette" use:modal role="dialog" aria-modal="true" aria-label={t("Command palette")}>
     <div class="top">
       <Icon name="search" size={16} />
       {#if moving}<span class="step">{t("Move to")}</span>{/if}
@@ -227,7 +250,7 @@
             <span class="ico"><Icon name={i.icon} size={15} /></span>
             <span class="label">{i.label}</span>
             {#if i.hint}<span class="hint">{i.hint}</span>{/if}
-            {#if i.keys}<span class="keys">{#each i.keys as k (k)}<kbd>{k}</kbd>{/each}</span>{/if}
+            {#if i.keys && (app.letters || i.keys.join("").length > 1)}<span class="keys">{#each i.keys as k (k)}<kbd>{k}</kbd>{/each}</span>{/if}
           </button>
         {/each}
       {:else}

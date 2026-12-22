@@ -69,9 +69,10 @@ content.
   `systemd --user` service with XDG autostart fallback) that watches incoming mail without keeping GTK/WebKit in memory
   and coordinates with the open window over D-Bus so connections and notifications are never duplicated
 - **Local cache** (SQLite) like Apple Mail: folders, lists and messages already seen open immediately, offline too;
-  the server is synced in the background downloading only new messages and changed flags, and recent messages (up
-  to 4 MB) are prefetched. With CONDSTORE (Gmail, Dovecot…) an unchanged folder costs a single command, and if only
-  flags changed only those arrive. Compressed bodies, the least used dropped above 1 GB, reads on a connection
+  the server is synced in the background downloading only new messages and changed flags, and recent messages (up to 4
+  MB) are prefetched. When a server does not answer, the saved mail stays in the list, which says that it is not up to
+  date and for which accounts. With CONDSTORE (Gmail, Dovecot…) an unchanged folder costs a single command, and if
+  only flags changed only those arrive. Compressed bodies, the least used dropped above 1 GB, reads on a connection
   separate from writes. At startup configuration, folders and first page arrive in a single call. File in
   `~/.cache/yatagarasu/mail.db` (600 permissions, `secure_delete`), which also holds the AI triage; removing an
   account deletes its cache and triage
@@ -85,11 +86,14 @@ content.
   views; create, edit and delete events, recurring ones included (RRULE computed in the event's time zone).
   Event details: **Join** button for Meet, Zoom, Teams and other video calls, clickable links, location on the
   map, organizer and guests with their answers, relative time ("in 25 min", "in progress")
-- Message list with preview and infinite scroll, **virtualized** (smooth with thousands of messages)
+- Message list with preview and infinite scroll, **virtualized** (smooth with thousands of messages); it keeps its
+  place when new mail arrives
 - **Instant search** in the local cache (subject, sender, recipients, preview; accent-insensitive), completed by
   the server's results, which also search the text and messages never downloaded
 - HTML reading in an isolated iframe (no scripts, DOM pre-cleaning), **remote content blocked** until you load
   it, inline `cid:` images served as `blob:`
+- **Mail in the theme of the app**: in the dark theme the colors of an email are adapted one by one, keeping their hue
+  and a contrast that can be read; "Original colors" shows the sender's. In the light theme emails stay as designed
 - Links in emails and events open a confirmation sheet with the **real domain**, and warn if the link text shows
   another site, if the domain is punycode, an IP or clear text (http)
 - Sender's real address always visible, warning if the display name contains another address
@@ -103,7 +107,7 @@ content.
   from the cache; the server is queried only for messages that reply to something
 - **Signature** per account
 - Copy in "Sent" for servers that do not do it themselves
-- AI assistant with streaming output:
+- AI assistant with streaming output, which says beforehand whether it can work and what is missing:
   - **Summarize**, **Draft reply**, **What do I need to do?**, free questions about the email
   - In the composer: **Write with AI** from an instruction, **Rewrite** (improve, fix, shorter, formal,
     friendlier, in English), undo
@@ -112,6 +116,8 @@ content.
   - Personal style added to every request
 - **Automatic signed updates** and a diagnostics report for bug reports
 - Light/dark theme following the system, native title bar (with folder and unread count in the title)
+- **Usable without the mouse**, with contrast and names for screen readers checked against WCAG 2.2 AA; what is still
+  missing is in the [design audit](ux-audit-yatagarasu.md)
 
 ## Shortcuts
 
@@ -127,16 +133,43 @@ content.
 | `Ctrl+K` | Command palette: every action, folder and person, filtered as you type |
 | `V` | Move the open message to a folder (in the palette) |
 | `Ctrl+B` | Show/hide the sidebar; the rail with Mail, Calendar and the accounts stays (click an account's letter to see only that account) |
-| `↑ ↓` or `j k` | Previous/next message |
+| `↑ ↓` or `j k` · `Home` `End` | Previous/next message · first/last loaded |
+| `Space` / `Shift+Space` | Scroll the open message, from the list too |
 | `Del` · `e` · `u` · `l` | Trash · Archive · Read/unread · Flag |
+| `Ctrl+P` | Export the message as PDF |
 | `Ctrl+Enter` / `Ctrl+S` | Send / Save draft (in the composer) |
 | `t` · `d` · `w` · `m` · `← →` | Today · Day · Week · Month · Previous/next (in the calendar) |
+| `Enter` · `Del` | Edit · Delete the selected event (Delete asks first) |
+
+`Esc` closes the window in front, and the arrows move in menus and submenus. Shortcuts of a letter alone can be turned
+off in *Settings → General*, for those who dictate or press them by mistake. On Linux Super and Alt are never used,
+alone or with another key: they belong to the window manager. On a Mac `⌘` works like `Ctrl`.
+
+The window goes down to 940×560. Where there is no room for every pane, the open assistant takes the place of the
+sidebar and then of the list: `Ctrl+B` and `Ctrl+F` bring them back.
 
 ## Connecting an AI
 
-Settings → **Intelligence**. Yatagarasu recognizes the CLIs already installed and offers them with one click
+Settings → **Assistant**. Yatagarasu recognizes the CLIs already installed and offers them with one click
 ("Found on this computer"); at the first launch it configures the one it finds. You can keep more than one and
-choose which to use from the assistant panel each time. A provider is just a command line:
+choose which to use from the assistant panel each time.
+
+The assistant opens from the toolbar of the message, or with `Ctrl+J`. Before any request it says, from the
+configuration and from what is installed, whether it can work:
+
+| State | Meaning |
+|---|---|
+| Available | the program is there, and so is the isolation if it is on |
+| Not set up | no provider: the panel explains what is needed and opens the settings |
+| Incomplete | no command, or an allowed folder that does not exist |
+| Not available | the program or `bubblewrap` is not installed; "Check again" after installing it |
+
+Whether you are signed in to a CLI is known only by asking it: press **Test**.
+
+Yatagarasu does not connect to MCP servers, on purpose. The text of an email is written by others, and a tool that
+reaches your files or accounts is what an instruction hidden in it would use.
+
+A provider is just a command line:
 
 - by default the prompt is written to **stdin** and the answer read from **stdout**;
 - `{prompt_file}` is replaced with the path of a private file (`0600`) that contains the prompt;
@@ -215,6 +248,7 @@ npm install
 npm run tauri dev      # run in development
 npm run check          # Svelte/TS type check
 npm test               # frontend logic (Node's own test runner)
+npm run test:ui        # the interface, in WebKitGTK (about half a minute)
 cd src-tauri && cargo test
 ```
 
@@ -230,7 +264,39 @@ Strings are written in English in the code: `t("…")` in TypeScript/Svelte, `tr
 with positional placeholders `{0}`, `{1}`. Translations are catalogs keyed by the English text in
 `src/lib/i18n/<lang>.json`, shared by the interface and the backend; the language comes from `LC_ALL`,
 `LC_MESSAGES` or `LANG`. A test (`cargo test i18n`) fails if a string used in the code has no Italian translation
-or if a translation loses a placeholder.
+or if a translation loses a placeholder. Where one English word needs two translations, a context goes before it and is
+never shown: `t("verb|Archive")` is the button, `t("Archive")` the folder (frontend only).
+
+### Interface
+
+Colors, sizes and shadows are tokens in `src/app.css`, for both themes. Some things are done in one place only:
+
+| For | Use |
+|---|---|
+| a question | `await app.ask({ title, text, ok, danger })`. Never `confirm()` or `alert()`: the dialog plugin makes them asynchronous, and the answer would always be yes (`npm test` refuses them) |
+| a window over the app | `use:modal` or `use:layer` (`src/lib/dialog.ts`): the focus goes in, stays, and comes back |
+| a key | `press(e)` (`src/lib/keys.ts`) tells whether it is for the app; it leaves out Super and Alt |
+| text on a color the user chose | `inkOn(color)`, and `app.markOf(id)` for an account |
+| whether the assistant can work | `app.aiUsable()`, and `<AiSetup />` to say why not |
+| the colors of an email | `src/lib/mailstyle.ts` |
+
+The method, the findings and what remains to be done are in the [design audit](ux-audit-yatagarasu.md).
+
+### Interface tests
+
+`npm run test:ui` builds the interface with a fake backend (`tests/ui/mock.js`) and tries it in the engine the app uses on
+Linux, on a screen that is not yours: your mail and settings are not involved. Every screen is checked in both themes, in
+Italian and in the smallest window (contrast, names, cut or tiny text, targets), then come mail colors, keys, focus and
+the list without a connection. It needs WebKitGTK's `MiniBrowser` and `WebKitWebDriver`, `kwin_wayland` and
+`dbus-run-session`; if one is missing the tests are skipped and say which.
+
+```bash
+node --test-name-pattern="secret" tests/ui/run.mjs   # one test; a failed one leaves a picture in tests/ui/out/failed/
+node tests/ui/shots.mjs settings it                  # pictures of the screens, in tests/ui/out/ (all without arguments)
+UI_SOURCE=../other-checkout npm run test:ui          # the same on another version, to compare
+```
+
+A new screen goes in `tests/ui/scenes.mjs`: checks and pictures then include it.
 
 ### Packages and updates
 

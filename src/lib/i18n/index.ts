@@ -17,9 +17,13 @@ export const locale = lang === "it" ? "it-IT" : navigator.language.startsWith("e
 
 const catalog = catalogs[lang] ?? null;
 
-/** Translates an English string, filling {0}, {1}… with `args`. */
+/**
+ * Translates an English string, filling {0}, {1}… with `args`.
+ * One English word may need two translations: t("verb|Archive") is what the button does, t("Archive")
+ * the folder. What comes before the bar tells them apart in the catalog and is never shown.
+ */
 export function t(text: string, ...args: (string | number)[]): string {
-  const tpl = catalog?.[text] ?? text;
+  const tpl = catalog?.[text] ?? text.replace(/^[a-z]+\|/, "");
   return args.length ? tpl.replace(/\{(\d+)\}/g, (m, i) => (args[+i] === undefined ? m : String(args[+i]))) : tpl;
 }
 

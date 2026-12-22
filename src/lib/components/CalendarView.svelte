@@ -1,18 +1,23 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
+  import { app } from "#lib/state.svelte.js";
   import type { CalEvent } from "#lib/api.js";
   import { addDays, cal, hm, sameDay, timeRange, type CalView } from "#lib/calendar.svelte.js";
+  import { inkOn } from "#lib/ink.js";
   import { meetingOf } from "#lib/richtext.js";
   import Icon from "./Icon.svelte";
   import ContextMenu, { type MenuItem } from "./ContextMenu.svelte";
   import EventPopover from "./EventPopover.svelte";
-  import { locale, t } from "#lib/i18n/index.js";
+  import { locale, t, tn } from "#lib/i18n/index.js";
 
   /** height of one hour in the week/day grid */
   const HOUR = 48;
   /** short weekday names from Monday (1 January 2024 was a Monday) */
   const WEEKDAYS = Array.from({ length: 7 }, (_, i) => new Date(2024, 0, 1 + i).toLocaleDateString(locale, { weekday: "short" }));
-  const MAX_IN_CELL = 3;
+  /** month view: rows of events that fit under the day number */
+  let gridHeight = $state(0);
+  let fit = $derived(gridHeight ? Math.max(1, Math.floor((gridHeight / 6 - 30) / 20)) : 4);
+  const fullDay = (d: Date) => d.toLocaleDateString(locale, { weekday: "long", day: "numeric", month: "long", year: "numeric" });
 
   let now = $state(new Date());
   onMount(() => {
@@ -141,7 +146,7 @@
 
   function open(ev: CalEvent, e: MouseEvent) {
     e.stopPropagation();
-    cal.selected = { ev, x: e.clientX, y: e.clientY };
+    cal.open(ev, e.clientX, e.clientY);
   }
 
   let menu = $state<{ x: number; y: number; ev: CalEvent } | null>(null);
@@ -151,20 +156,20 @@
     cal.selected = null;
     menu = { x: e.clientX, y: e.clientY, ev };
   }
-  function menuItems(ev: CalEvent): MenuItem[] {
-    const ro = cal.calendar(ev.calendar)?.readOnly ?? true;
+  function menuItems({ ev, x, y }: { ev: CalEvent; x: number; y: number }): MenuItem[] {
+    const ro = !cal.canEdit(ev);
     const items: MenuItem[] = [
-      { label: t("Open"), icon: "calendar", action: () => (cal.selected = { ev, x: menu?.x ?? 200, y: menu?.y ?? 200 }) },
+      { label: t("Open"), icon: "calendar", action: () => cal.open(ev, x, y) },
       { label: t("Edit…"), icon: "compose", disabled: ro, action: () => cal.edit(ev) },
       "sep",
     ];
     if (ev.recurring) {
       items.push(
-        { label: t("Delete only this one"), icon: "trash", danger: true, disabled: ro, action: () => cal.remove(ev, true) },
-        { label: t("Delete the whole series"), icon: "trash", danger: true, disabled: ro, action: () => cal.remove(ev, false) },
+        { label: t("Delete only this one"), icon: "trash", danger: true, disabled: ro, action: () => cal.askRemove(ev, true) },
+        { label: t("Delete the whole series"), icon: "trash", danger: true, disabled: ro, action: () => cal.askRemove(ev) },
       );
     } else {
-      items.push({ label: t("Delete"), icon: "trash", hint: t("Del"), danger: true, disabled: ro, action: () => cal.remove(ev, false) });
+      items.push({ label: t("Delete"), icon: "trash", hint: t("Del"), danger: true, disabled: ro, action: () => cal.askRemove(ev) });
     }
     return items;
   }
@@ -183,12 +188,12 @@
     <div class="spacer"></div>
     <div class="nav">
       <button class="tb-btn" title={t("Previous (←)")} aria-label={t("Previous")} onclick={() => cal.go(-1)}><Icon name="chevronLeft" size={16} /></button>
-      <button class="btn today" title={t("Today (T)")} onclick={() => cal.today()}>{t("Today")}</button>
+      <button class="btn today" title={app.tip(t("Today (T)"))} onclick={() => cal.today()}>{t("Today")}</button>
       <button class="tb-btn" title={t("Next (→)")} aria-label={t("Next")} onclick={() => cal.go(1)}><Icon name="chevronRight" size={16} /></button>
     </div>
-    <div class="seg" role="tablist">
+    <div class="seg" role="group" aria-label={t("View")}>
       {#each views as [v, label]}
-        <button role="tab" aria-selected={cal.view === v} class:on={cal.view === v} title="{label} ({label[0]})" onclick={() => cal.setView(v)}>{label}</button>
+        <button aria-pressed={cal.view === v} class:on={cal.view === v} title="{label} ({label[0]})" onclick={() => cal.setView(v)}>{label}</button>
       {/each}
     </div>
     <button class="tb-btn" title={t("Refresh")} aria-label={t("Refresh")} onclick={() => cal.load(true)}><Icon name="refresh" size={16} /></button>
@@ -200,28 +205,30 @@
       <div class="wk-head">
         {#each WEEKDAYS as w}<div>{w}</div>{/each}
       </div>
-      <div class="grid">
+      <div class="grid" bind:clientHeight={gridHeight}>
         {#each days as d (d.getTime())}
           {@const list = onDay(d, cal.visible).sort(allDayFirst)}
           {@const other = d.getMonth() !== cal.cursor.getMonth()}
+          {@const shown = list.length > fit ? fit - 1 : fit}
           <div
             class="cell"
             class:other
             class:weekend={d.getDay() === 0 || d.getDay() === 6}
-            role="gridcell"
-            tabindex="-1"
+            role="group"
+            aria-label={fullDay(d)}
             ondblclick={() => cal.newEvent(new Date(d.getFullYear(), d.getMonth(), d.getDate(), 9))}
           >
             <button class="num" class:today={sameDay(d, now)} onclick={() => cal.goto(d, "day")} title={t("Open the day")}>
               {d.getDate() === 1 ? d.toLocaleDateString(locale, { day: "numeric", month: "short" }) : d.getDate()}
             </button>
-            {#each list.slice(0, list.length > MAX_IN_CELL + 1 ? MAX_IN_CELL : MAX_IN_CELL + 1) as ev (ev.id)}
+            {#each list.slice(0, shown) as ev (ev.id)}
               <button
                 class="chip"
                 class:allday={ev.allDay}
                 class:past={ev.end <= now.getTime()}
                 class:active={cal.selected?.ev.id === ev.id}
                 style:--c={cal.colorOf(ev.calendar)}
+                style:--ink={inkOn(cal.colorOf(ev.calendar))}
                 onclick={(e) => open(ev, e)}
                 ondblclick={(e) => e.stopPropagation()}
                 oncontextmenu={(e) => onMenu(ev, e)}
@@ -231,8 +238,8 @@
                 <span class="lbl">{ev.title}</span>
               </button>
             {/each}
-            {#if list.length > MAX_IN_CELL + 1}
-              <button class="more" onclick={() => cal.goto(d, "day")}>{t("+{0} more", list.length - MAX_IN_CELL)}</button>
+            {#if list.length > shown}
+              <button class="more" onclick={() => cal.goto(d, "day")}>{shown ? t("+{0} more", list.length - shown) : tn("{0} event", "{0} events", list.length)}</button>
             {/if}
           </div>
         {/each}
@@ -252,12 +259,13 @@
       <div class="allday-row">
         <div class="gutter label">{t("all day")}</div>
         {#each days as d (d.getTime())}
-          <div class="allday-col" role="gridcell" tabindex="-1" ondblclick={() => cal.newEvent(d, true)}>
+          <div class="allday-col" role="group" aria-label={`${fullDay(d)}, ${t("all day")}`} ondblclick={() => cal.newEvent(d, true)}>
             {#each onDay(d, cal.visible).filter((e) => e.allDay) as ev (ev.id)}
               <button
                 class="chip allday"
                 class:active={cal.selected?.ev.id === ev.id}
                 style:--c={cal.colorOf(ev.calendar)}
+                style:--ink={inkOn(cal.colorOf(ev.calendar))}
                 onclick={(e) => open(ev, e)}
                 ondblclick={(e) => e.stopPropagation()}
                 oncontextmenu={(e) => onMenu(ev, e)}
@@ -269,7 +277,9 @@
           </div>
         {/each}
       </div>
-      <div class="hours" bind:this={scroller} bind:clientWidth={hoursWidth}>
+      <!-- a stop for Tab: with no events there is nothing else to scroll the hours from -->
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <div class="hours" bind:this={scroller} bind:clientWidth={hoursWidth} role="group" aria-label={cal.title} tabindex="0">
         <div class="hours-inner" style:height="{24 * HOUR}px">
           <div class="gutter">
             {#each Array(24) as _, h}
@@ -277,7 +287,7 @@
             {/each}
           </div>
           {#each days as d (d.getTime())}
-            <div class="day-col" class:today={sameDay(d, now)} role="gridcell" tabindex="-1" ondblclick={(e) => createAt(d, e)}>
+            <div class="day-col" class:today={sameDay(d, now)} role="group" aria-label={fullDay(d)} ondblclick={(e) => createAt(d, e)}>
               {#each layout(d, cal.visible) as p (p.ev.id)}
                 {@const left = `${p.indent} * var(--indent)`}
                 {@const join = meetingOf(p.ev)}
@@ -288,6 +298,7 @@
                   class:past={p.ev.end <= now.getTime()}
                   class:active={cal.selected?.ev.id === p.ev.id}
                   style:--c={cal.colorOf(p.ev.calendar)}
+                  style:--ink={inkOn(cal.colorOf(p.ev.calendar))}
                   style:--lines={p.lines}
                   style:top="{p.top}px"
                   style:height="{p.height - 2}px"
@@ -321,9 +332,11 @@
   {/if}
 </section>
 
-{#if cal.selected}<EventPopover />{/if}
+{#key cal.selected}
+  {#if cal.selected}<EventPopover />{/if}
+{/key}
 {#if menu}
-  <ContextMenu x={menu.x} y={menu.y} items={menuItems(menu.ev)} onclose={() => (menu = null)} />
+  <ContextMenu x={menu.x} y={menu.y} items={menuItems(menu)} onclose={() => (menu = null)} />
 {/if}
 
 <style>
@@ -381,7 +394,7 @@
   .seg button.on {
     background: var(--bg-elevated);
     color: var(--text);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12), 0 0 0 0.5px var(--separator);
+    box-shadow: 0 0 0 1px var(--separator);
   }
 
   /* ----- month ----- */
@@ -398,9 +411,9 @@
   }
   .wk-head div {
     padding: 6px 10px;
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--text-3);
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-2);
     text-align: right;
   }
   .grid {
@@ -446,7 +459,7 @@
   }
   .num.today {
     background: var(--accent);
-    color: #fff;
+    color: var(--accent-fg);
     font-weight: 700;
   }
   .chip {
@@ -458,21 +471,24 @@
     height: 19px;
     padding: 0 5px;
     border-radius: 4px;
-    font-size: 11.5px;
+    font-size: 12px;
     text-align: left;
     flex-shrink: 0;
   }
   .chip:hover {
     background: var(--bg-hover);
   }
+  /* the calendar's colour is a tint and a mark, never the text: any colour a
+     server sends has to stay readable */
   .chip.allday {
     background: color-mix(in srgb, var(--c) 22%, transparent);
-    color: color-mix(in srgb, var(--c) 70%, var(--text));
+    box-shadow: inset 3px 0 0 var(--c);
+    padding-left: 8px;
     font-weight: 500;
   }
   .chip.active {
     background: var(--c);
-    color: #fff;
+    color: var(--ink);
   }
   .chip .dot {
     width: 7px;
@@ -482,7 +498,7 @@
     flex-shrink: 0;
   }
   .chip.active .dot {
-    background: #fff;
+    background: var(--ink);
   }
   .chip .t {
     color: var(--text-2);
@@ -490,7 +506,7 @@
     flex-shrink: 0;
   }
   .chip.active .t {
-    color: rgba(255, 255, 255, 0.85);
+    color: inherit;
   }
   .lbl {
     overflow: hidden;
@@ -498,7 +514,7 @@
     text-overflow: ellipsis;
   }
   .more {
-    font-size: 11px;
+    font-size: 12px;
     color: var(--text-2);
     text-align: left;
     padding: 0 5px;
@@ -536,7 +552,7 @@
     background: var(--bg-hover);
   }
   .wd {
-    font-size: 11.5px;
+    font-size: 12px;
     color: var(--text-2);
     text-transform: capitalize;
   }
@@ -546,7 +562,7 @@
     font-variant-numeric: tabular-nums;
   }
   .day-head.today .dn {
-    color: #fff;
+    color: var(--accent-fg);
     background: var(--accent);
     border-radius: 13px;
     min-width: 26px;
@@ -558,8 +574,8 @@
     overflow-y: auto;
   }
   .gutter.label {
-    font-size: 10px;
-    color: var(--text-3);
+    font-size: 11px;
+    color: var(--text-2);
     text-align: right;
     padding: 4px 6px 4px 0;
     line-height: 1.15;
@@ -578,6 +594,9 @@
     overflow-y: auto;
     min-height: 0;
   }
+  .hours:focus-visible {
+    outline-offset: -2px;
+  }
   .hours-inner {
     position: relative;
   }
@@ -588,8 +607,8 @@
     position: absolute;
     right: 8px;
     transform: translateY(-50%);
-    font-size: 10.5px;
-    color: var(--text-3);
+    font-size: 11px;
+    color: var(--text-2);
     font-variant-numeric: tabular-nums;
   }
   .day-col {
@@ -619,11 +638,11 @@
     overflow: hidden;
     text-align: left;
     background: color-mix(in srgb, var(--c) 20%, var(--bg));
-    color: color-mix(in srgb, var(--c) 60%, var(--text));
+    color: var(--text);
     border-left: 3px solid var(--c);
     /* border in the background color: overlapping events stay distinct */
     box-shadow: 0 0 0 1px var(--bg);
-    font-size: 11.5px;
+    font-size: 12px;
     line-height: 14px;
   }
   .block:hover {
@@ -631,17 +650,17 @@
   }
   .block.past {
     background: color-mix(in srgb, var(--c) 10%, var(--bg));
-    color: color-mix(in srgb, var(--c) 35%, var(--text-2));
+    color: var(--text-2);
     border-left-color: color-mix(in srgb, var(--c) 55%, var(--bg));
   }
   .block.active {
     background: var(--c);
-    color: #fff;
+    color: var(--ink);
     border-left-color: var(--c);
   }
   .block.narrow {
     padding: 2px 3px 2px 4px;
-    font-size: 10.5px;
+    font-size: 11px;
   }
   .block.narrow .b-title {
     overflow-wrap: break-word;
@@ -684,7 +703,7 @@
     margin-right: 3px;
   }
   .b-time {
-    opacity: 0.85;
+    color: var(--text-2);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -692,8 +711,20 @@
     font-variant-numeric: tabular-nums;
     flex-shrink: 0;
   }
+  .block.active .b-time {
+    color: inherit;
+  }
+  /* over: the mark fades, the words stay readable */
   .chip.past:not(.active) {
-    opacity: 0.55;
+    color: var(--text-2);
+    font-weight: 400;
+  }
+  .chip.past:not(.active, .allday) .dot {
+    opacity: 0.45;
+  }
+  .chip.allday.past:not(.active) {
+    background: color-mix(in srgb, var(--c) 10%, transparent);
+    box-shadow: inset 3px 0 0 color-mix(in srgb, var(--c) 45%, transparent);
   }
   .now {
     position: absolute;
