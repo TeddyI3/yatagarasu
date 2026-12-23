@@ -19,7 +19,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -39,6 +39,8 @@ struct Desk {
     /// things for the desktop's own connection to do
     tell: mpsc::Sender<Box<dyn FnOnce(&Connection) + Send>>,
     client: Connection,
+    /// the connection that sent the last notification
+    notifier: Arc<Mutex<String>>,
 }
 
 fn connect(address: &str) -> Connection {
@@ -77,6 +79,8 @@ impl Desk {
         let (tx, seen) = mpsc::channel::<Seen>();
         let (tell, orders) = mpsc::channel::<Box<dyn FnOnce(&Connection) + Send>>();
         let desktop = connect(&address);
+        let notifier = Arc::new(Mutex::new(String::new()));
+        let sender = notifier.clone();
         std::thread::spawn(move || {
             let mut notifications = 0u32;
             desktop.start_receive(
@@ -87,6 +91,7 @@ impl Desk {
                     let mut reply = msg.method_return();
                     if member == "Notify" {
                         notifications += 1;
+                        *sender.lock().unwrap() = msg.sender().unwrap().to_string();
                         reply = reply.append1(notifications);
                     }
                     let _ = c.send(reply);
@@ -105,7 +110,7 @@ impl Desk {
                 }
             }
         });
-        Some(Self { client: connect(&address), dir, address, bus, daemon: None, seen, tell })
+        Some(Self { client: connect(&address), notifier, dir, address, bus, daemon: None, seen, tell })
     }
 
     fn own(&self, name: &'static str) {
@@ -449,9 +454,15 @@ fn the_state_is_the_one_of_the_mail_servers() {
         .unwrap();
     assert_eq!(desk.sees("Show"), ["mail:acc1:42", ""]);
     // also from the history, after its time is over, and with what lets the window come to the front
+    // (Noctalia tells only who sent the notification, not everybody)
+    let to = desk.notifier.lock().unwrap().clone();
     desk.tell
-        .send(Box::new(|c| {
-            let signal = |name: &'static str| Message::signal(&"/org/freedesktop/Notifications".into(), &"org.freedesktop.Notifications".into(), &name.into());
+        .send(Box::new(move |c| {
+            let signal = |name: &'static str| {
+                let mut m = Message::signal(&"/org/freedesktop/Notifications".into(), &"org.freedesktop.Notifications".into(), &name.into());
+                m.set_destination(Some(to.as_str().into()));
+                m
+            };
             c.send(signal("NotificationClosed").append2(3u32, 1u32)).unwrap();
             c.send(signal("ActivationToken").append2(3u32, "token-2")).unwrap();
             c.send(signal("ActionInvoked").append2(3u32, "default")).unwrap();

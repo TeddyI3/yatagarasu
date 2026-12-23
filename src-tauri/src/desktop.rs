@@ -173,50 +173,6 @@ fn inherit_graphical_env(cmd: &mut Command) {
     }
 }
 
-/// System notification. On Linux it uses org.freedesktop.Notifications; the text
-/// is passed as data, but notification servers interpret a subset of markup,
-/// so we neutralize it. Returns the notification ID (used to match click
-/// actions back to Yatagarasu).
-pub fn notify(title: &str, body: &str) -> Option<u32> {
-    #[cfg(target_os = "linux")]
-    {
-        use dbus::arg::{PropMap, Variant};
-        use std::sync::{Mutex, OnceLock};
-        // one session bus connection for the whole app, recreated only if it drops
-        static BUS: OnceLock<Mutex<Option<dbus::blocking::Connection>>> = OnceLock::new();
-        let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-        let actions = vec!["default".to_string(), crate::i18n::t("Open").to_string()];
-        let send = |c: &dbus::blocking::Connection| -> Option<u32> {
-            let proxy = c.with_proxy("org.freedesktop.Notifications", "/org/freedesktop/Notifications", std::time::Duration::from_secs(3));
-            let mut hints = PropMap::new();
-            hints.insert("desktop-entry".into(), Variant(Box::new("yatagarasu".to_string())));
-            hints.insert("category".into(), Variant(Box::new("email.arrived".to_string())));
-            proxy
-                .method_call::<(u32,), _, _, _>(
-                    "org.freedesktop.Notifications",
-                    "Notify",
-                    ("Yatagarasu", 0u32, "mail-unread", esc(title), esc(body), actions.clone(), hints, -1i32),
-                )
-                .ok()
-                .map(|(id,)| id)
-                .filter(|&id| id != 0)
-        };
-        let mut bus = BUS.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(c) = bus.as_ref()
-            && let Some(id) = send(c)
-        {
-            return Some(id);
-        }
-        *bus = dbus::blocking::Connection::new_session().ok();
-        bus.as_ref().and_then(send)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (title, body);
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #[test]

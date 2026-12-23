@@ -10,6 +10,7 @@ mod desktop;
 mod export;
 mod idle;
 mod mail;
+mod notify;
 mod oauth;
 #[cfg(target_os = "linux")]
 mod renderer;
