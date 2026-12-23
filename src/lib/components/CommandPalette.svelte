@@ -290,6 +290,7 @@
     background: var(--raised);
     box-shadow: var(--shadow-sheet);
     overflow: hidden;
+    animation: var(--enter-pop);
   }
   .top {
     display: flex;

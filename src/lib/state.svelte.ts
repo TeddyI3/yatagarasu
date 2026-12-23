@@ -375,7 +375,7 @@ class AppState {
   /** The next screenful of the open message (Space), or the one before. */
   scrollMessage(way: 1 | -1) {
     const s = document.querySelector<HTMLElement>(".reader .scroll");
-    s?.scrollBy({ top: way * (s.clientHeight - 60), behavior: getMotion() === "full" ? "smooth" : "auto" });
+    s?.scrollBy({ top: way * (s.clientHeight - 60), behavior: getMotion() === "smooth" ? "smooth" : "auto" });
   }
 
   /** Goes to the search field of the list (Ctrl+F), from anywhere. */

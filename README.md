@@ -256,9 +256,11 @@ cd src-tauri && cargo test
 
 Linux system dependencies: `webkit2gtk-4.1`, `libsoup3`, `openssl`, `dbus`; `bubblewrap` recommended.
 
-In Wayland sessions Yatagarasu sets `WEBKIT_DISABLE_DMABUF_RENDERER=1`: with WebKitGTK's DMA-BUF renderer (seen
-on KDE Plasma) the window stopped repainting until it was resized. X11 keeps the GPU renderer. To choose yourself,
-start the app with the variable set (`0` = DMA-BUF on Wayland too).
+In Wayland sessions the window is drawn by the GPU (WebKitGTK's DMA-BUF renderer), except on KDE Plasma, where with it
+the window was seen to stop repainting until it was resized: there Yatagarasu sets `WEBKIT_DISABLE_DMABUF_RENDERER=1`.
+It also does so, until the next version, after two starts in a row that end within 5 seconds, as with a driver that does
+not work. To choose yourself, start the app with the variable set (`0` = GPU, `1` = no GPU); to try the GPU again,
+delete `~/.config/yatagarasu/gpu-start`. The rules are in `src-tauri/src/renderer.rs`.
 
 ### Translations
 
@@ -270,6 +272,13 @@ or if a translation loses a placeholder. Where one English word needs two transl
 never shown: `t("verb|Archive")` is the button, `t("Archive")` the folder (frontend only).
 
 ### Interface
+
+**Motion.** Durations, curves and entrances are the `--motion-*`, `--ease-*` and `--enter-*` tokens of `src/app.css`; a
+test refuses other values in the components. Only `transform` and `opacity` move (folding an account in the sidebar also
+animates its height). Settings → General → Motion & Animations has two options, Smooth animations and Reduced motion.
+Until one is picked the app follows the system's "reduce motion", also while it is open; a choice that differs from the
+system's wins over it and is remembered; picking what the system asks for goes back to following it.
+Do not put blurred shadows on something as tall as an email: without the GPU they are drawn again at every frame.
 
 Colors, sizes and shadows are tokens in `src/app.css`, for both themes. Some things are done in one place only:
 

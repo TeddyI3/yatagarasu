@@ -11,6 +11,8 @@ mod export;
 mod idle;
 mod mail;
 mod oauth;
+#[cfg(target_os = "linux")]
+mod renderer;
 mod sandbox;
 mod smtp;
 mod update;
@@ -1133,6 +1135,12 @@ pub fn run_daemon() -> Res<()> {
     daemon::run_daemon()
 }
 
+/// To call at the start of `main`, before any thread is created.
+#[cfg(target_os = "linux")]
+pub fn choose_renderer() {
+    renderer::choose()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1161,6 +1169,8 @@ pub fn run() {
                 })
                 .on_navigation(is_app_url)
                 .build()?;
+            #[cfg(target_os = "linux")]
+            renderer::watch();
             daemon::start_gui_bridge(&handle);
             // bubblewrap check outside the path of the first get_config
             std::thread::spawn(sandbox::available);
@@ -1266,8 +1276,14 @@ pub fn run() {
             update::update_install,
             update::diagnostics,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while starting Yatagarasu");
+        .build(tauri::generate_context!())
+        .expect("error while starting Yatagarasu")
+        .run(|_app, _event| {
+            #[cfg(target_os = "linux")]
+            if let tauri::RunEvent::Exit = _event {
+                renderer::survived();
+            }
+        });
 }
 
 #[cfg(test)]

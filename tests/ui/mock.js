@@ -60,6 +60,8 @@
     vh: `<style>.p{padding-top:5vh}</style><div style="min-height:100vh;padding:20px;background:#eeeeee">full height</div><p class="p">after</p>`,
     full: `<html><head><style>html,body{height:100% !important}body{padding:20px;background:#eeeeee}</style></head><body><table height="100%"><tr><td>an old template</td></tr></table></body></html>`,
     absolute: `<div style="position:absolute;top:0;left:0">at the top</div><div style="position:absolute;top:300px;left:0;height:40px">far below</div>`,
+    // a card tens of thousands of pixels high
+    long: Array.from({ length: 400 }, (_, i) => `<p>Paragraph ${i + 1}. A line long enough to wrap in the reader, as in any longer letter, and then to go on a little more.</p>`).join(""),
   };
   const senders = [
     ["Mara Lind", "mara@example.net", "Lunch on Thursday?", "person"],

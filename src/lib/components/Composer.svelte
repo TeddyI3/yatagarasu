@@ -425,12 +425,6 @@
     display: grid;
     place-items: center;
     z-index: 50;
-    animation: fade 0.15s ease-out;
-  }
-  @keyframes fade {
-    from {
-      opacity: 0;
-    }
   }
   .sheet {
     width: min(760px, calc(100vw - 80px));
@@ -441,13 +435,7 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    animation: pop 0.22s cubic-bezier(0.2, 0.9, 0.3, 1.15);
-  }
-  @keyframes pop {
-    from {
-      transform: translateY(12px) scale(0.97);
-      opacity: 0;
-    }
+    animation: var(--enter-sheet);
   }
   header {
     height: 46px;

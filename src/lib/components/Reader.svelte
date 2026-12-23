@@ -369,7 +369,7 @@
     gap: 12px;
     padding: 12px 16px;
     text-align: left;
-    transition: background 0.12s;
+    transition: background var(--motion-fast) var(--ease-standard);
   }
   .folded:hover {
     background: var(--bg-selected-muted);
@@ -414,7 +414,10 @@
     font-size: 11px;
     font-weight: 600;
   }
+  /* As tall as the email, tens of thousands of pixels: without the GPU the engine draws a blurred shadow
+     again, whole, at every frame of a scroll (33 ms on a large window). Only the ring, which costs nothing. */
   .open {
+    box-shadow: var(--shadow-tall);
     padding: 14px 16px 16px;
     /* in line with the sender's name; at the edge if the card is under 520 px */
     --under-name: clamp(0px, (100% - 520px) * 999, 40px);

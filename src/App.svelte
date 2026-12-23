@@ -329,7 +329,7 @@
     box-shadow: var(--shadow-sheet);
     z-index: 100;
     white-space: pre-wrap;
-    animation: up 0.2s ease-out;
+    animation: toast var(--motion-slow) var(--ease-enter) backwards;
   }
   .toast span {
     max-height: 40vh;
@@ -376,6 +376,7 @@
     background: var(--raised);
     box-shadow: var(--shadow-sheet);
     z-index: 90;
+    animation: var(--enter-sheet);
   }
   .update-text {
     flex: 1 0 100%;
@@ -393,7 +394,8 @@
     max-height: 7.5em;
     overflow-y: auto;
   }
-  @keyframes up {
+  /* its own: it is centered with a transform */
+  @keyframes toast {
     from { opacity: 0; transform: translate(-50%, 8px); }
   }
 </style>

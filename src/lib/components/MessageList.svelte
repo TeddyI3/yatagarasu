@@ -497,7 +497,6 @@
     background: var(--bg-hover);
     box-shadow: inset 0 0 0 1px var(--field-edge);
     color: var(--text-2);
-    transition: box-shadow 0.15s;
   }
   .sfield:focus-within {
     box-shadow: inset 0 0 0 1px var(--accent);

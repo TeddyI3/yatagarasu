@@ -330,7 +330,7 @@
   .chev {
     display: inline-flex;
     color: var(--text-2);
-    transition: transform 0.15s;
+    transition: transform var(--motion-normal) var(--ease-standard);
   }
   .chev.closed {
     transform: rotate(-90deg);
@@ -342,7 +342,7 @@
   .folders {
     display: grid;
     grid-template-rows: 1fr;
-    transition: grid-template-rows 0.16s ease;
+    transition: grid-template-rows var(--motion-normal) var(--ease-standard);
   }
   .folders.shut {
     grid-template-rows: 0fr;
@@ -365,7 +365,7 @@
     text-align: left;
     color: var(--text);
     flex-shrink: 0;
-    transition: background-color 0.12s;
+    transition: background-color var(--motion-fast) var(--ease-standard);
   }
   .row:hover {
     background: var(--bg-hover);
