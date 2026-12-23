@@ -97,7 +97,7 @@
     height: 38px;
     border-radius: 8px;
     color: var(--text-2);
-    transition: background 0.12s, color 0.12s;
+    transition: background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
   }
   .app:hover {
     background: var(--chrome-hover);
@@ -120,7 +120,7 @@
     height: 32px;
     border-radius: 50%;
     color: var(--text-2);
-    transition: box-shadow 0.12s, color 0.12s;
+    transition: color var(--motion-fast) var(--ease-standard);
   }
   .all:hover {
     color: var(--text);
@@ -140,7 +140,6 @@
     background: var(--c);
     font-size: 12px;
     font-weight: 600;
-    transition: box-shadow 0.12s, opacity 0.12s;
   }
   .acct:hover {
     box-shadow: 0 0 0 2px var(--chrome), 0 0 0 3.5px var(--c);
@@ -172,7 +171,7 @@
     height: 30px;
     border-radius: 8px;
     color: var(--text-2);
-    transition: background 0.12s, color 0.12s;
+    transition: background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
   }
   .tool:hover {
     background: var(--chrome-hover);

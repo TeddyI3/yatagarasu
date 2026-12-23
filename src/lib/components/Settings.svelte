@@ -2,7 +2,7 @@
   import { onMount, tick, untrack } from "svelte";
   import { getVersion } from "@tauri-apps/api/app";
   import { listen } from "@tauri-apps/api/event";
-  import { getMotion, setMotion, type Motion } from "#lib/motion.js";
+  import { getMotion, onSystemMotion, setMotion, type Motion } from "#lib/motion.js";
   import { app } from "#lib/state.svelte.js";
   import { api, errorText, type Account, type AiProvider, type AiService, type DaemonStatus, type OAuthSettings, type PresetInfo } from "#lib/api.js";
   import { AiError, providerRisk, streamAi, type AiStream } from "#lib/ai.js";
@@ -486,9 +486,10 @@
   // applied at once, like the other appearance settings of the system
   let motion = $state<Motion>(getMotion());
   function chooseMotion(m: Motion) {
-    motion = m;
     setMotion(m);
+    motion = getMotion();
   }
+  $effect(() => onSystemMotion(() => (motion = getMotion())));
   getVersion().then((v) => (version = v)).catch(() => {});
   let checking = $state(false);
   async function checkNow() {
@@ -997,12 +998,12 @@
 
         <div class="about">
           <div>
-            <b>{t("Animations")}</b>
-            <small>{t("macOS style: smooth transitions for windows, menus and panels, run by the GPU. Reduced: almost no movement.")}</small>
+            <b>{t("Motion & Animations")}</b>
+            <small>{t("Choose how interface animations and transitions behave throughout the application. Until you change it, this follows the system.")}</small>
           </div>
-          <div class="segmented small motion" role="group" aria-label={t("Animations")}>
-            <button class:on={motion === "full"} aria-pressed={motion === "full"} onclick={() => chooseMotion("full")}>{t("macOS style")}</button>
-            <button class:on={motion === "reduced"} aria-pressed={motion === "reduced"} onclick={() => chooseMotion("reduced")}>{t("Reduced")}</button>
+          <div class="segmented small motion" role="group" aria-label={t("Motion & Animations")}>
+            <button class:on={motion === "smooth"} aria-pressed={motion === "smooth"} onclick={() => chooseMotion("smooth")}>{t("Smooth animations")}</button>
+            <button class:on={motion === "reduced"} aria-pressed={motion === "reduced"} onclick={() => chooseMotion("reduced")}>{t("Reduced motion")}</button>
           </div>
         </div>
 
@@ -1109,13 +1110,7 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    animation: pop 0.22s cubic-bezier(0.2, 0.9, 0.3, 1.15);
-  }
-  @keyframes pop {
-    from {
-      transform: translateY(10px) scale(0.97);
-      opacity: 0;
-    }
+    animation: var(--enter-sheet);
   }
   header {
     position: relative;

@@ -1099,6 +1099,50 @@ describe("the interface", { concurrency: WINDOWS * 2, skip }, () => {
     assert.equal(await there(b, ".toast .undo"), false);
   });
   // ---------- zoom ----------
+  ui("motion: smooth or reduced, applied at once and remembered", "dark", async (b) => {
+    const now = () => b.js(() => document.documentElement.dataset.motion);
+    const pressed = () => b.js(() => [...document.querySelectorAll('[aria-label="Motion & Animations"] button')].map((e) => [e.innerText, e.getAttribute("aria-pressed")]));
+    // how long the entrance of a window and the answer of a button last, in ms
+    const times = () => b.js(() => [getComputedStyle(document.querySelector(".sheet")).animationDuration, getComputedStyle(document.querySelector(".tb-btn")).transitionDuration.split(",")[0]].map((s) => parseFloat(s) * 1000));
+    await b.load();
+    assert.equal(await now(), "smooth");
+    await settings(b, "General");
+    assert.deepEqual(await pressed(), [["Smooth animations", "true"], ["Reduced motion", "false"]]);
+    assert.deepEqual(await times(), [200, 120]);
+    await press(b, "Reduced motion");
+    assert.equal(await now(), "reduced");
+    assert.deepEqual(await pressed(), [["Smooth animations", "false"], ["Reduced motion", "true"]]);
+    assert.ok((await times()).every((ms) => ms < 1));
+    // the choice is still there after a restart, and everything opens and closes as before
+    await b.load("reset=0");
+    assert.equal(await now(), "reduced");
+    await ctrl(b, "k");
+    await appears(b, ".palette");
+    await b.keys(KEY.esc);
+    await goes(b, ".palette");
+    await settings(b, "General");
+    await press(b, "Smooth animations");
+    assert.equal(await now(), "smooth");
+    assert.equal(await b.js(() => localStorage.getItem("motion")), null, "the system's own choice is not an exception");
+  });
+
+  ui("“macOS style” of earlier versions is now smooth", "light", async (b) => {
+    await b.load("ls.motion=full");
+    assert.equal(await b.js(() => document.documentElement.dataset.motion), "smooth");
+  });
+
+  ui("nothing blurred is drawn around a message as tall as its email", "dark", async (b) => {
+    await b.load("body=long");
+    await b.click(".list .item");
+    const { height, shadow } = await b.until(() => {
+      const card = document.querySelector(".card.open");
+      return card?.offsetHeight > 10000 && { height: card.offsetHeight, shadow: getComputedStyle(card).boxShadow };
+    });
+    // each shadow is "color x y blur spread": without the GPU the blur would be drawn again at every frame
+    const blurs = [...shadow.matchAll(/(-?[\d.]+)px (-?[\d.]+)px ([\d.]+)px (-?[\d.]+)px/g)].map((m) => Number(m[3]));
+    assert.ok(blurs.length > 0 && blurs.every((n) => n === 0), `${height} px, ${shadow}`);
+  });
+
   ui("Ctrl with +, - and 0: larger, smaller, as before, and it is remembered", "dark", async (b) => {
     const zoom = (z) => b.until((v) => window.__mock.zoom === v, z);
     await b.resize(1320, 840);
