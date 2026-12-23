@@ -56,7 +56,8 @@
     a.bcc === b.bcc &&
     a.account === b.account &&
     a.tokens === b.tokens;
-  let saved = $state.raw(snapshot());
+  // one that was taken back is not saved anywhere: closing asks
+  let saved = $state.raw<Snap>(app.draft?.unsaved ? { ...snapshot(), account: "" } : snapshot());
   let dirty = $derived(!same(snapshot(), saved));
 
   function outgoing(): Outgoing {
@@ -151,13 +152,15 @@
     sending = true;
     try {
       await saving;
-      await api.sendMessage(outgoing());
-      const ctx = d.context;
-      if (ctx && !ctx.draft && d.inReplyTo) api.setFlag(ctx.account, ctx.folder, ctx.uid, "answered", true).catch(() => {});
-      const wasDraft = d.draftUid !== null;
-      app.draft = null;
-      app.notify(t("Message sent"));
-      if (wasDraft && app.viewRole === "drafts") app.loadMessages(true);
+      const draft = d;
+      if (app.prefs.undoSend === "0") {
+        await api.sendMessage(outgoing());
+        app.draft = null;
+        app.sent(draft);
+      } else {
+        await app.sendLater(draft, outgoing());
+        app.draft = null;
+      }
     } catch (e) {
       app.notify(errorText(e), "error");
     } finally {

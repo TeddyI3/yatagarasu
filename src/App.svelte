@@ -116,7 +116,7 @@
   }
 
   /** something typed that closing could lose */
-  let writing = $derived(!!(app.draft || cal.editing));
+  let writing = $derived(!!(app.draft || cal.editing || app.leaving?.state === "failed"));
   /** A clicked message, waiting for the window over the app to close. */
   let waiting = $state<Target | null>(null);
   /** What is open over the app stays: a message being written is not left for another place. */
@@ -176,8 +176,8 @@
     const m = app.target;
     const picked = app.pickedMessages;
     if (mod && k === "n") { e.preventDefault(); app.compose(); }
-    else if (mod && e.shiftKey && k === "r") { e.preventDefault(); app.withFull(m, (x) => app.reply(x, true)); }
-    else if (mod && k === "r") { e.preventDefault(); app.withFull(m, (x) => app.reply(x)); }
+    else if (mod && e.shiftKey && k === "r") { e.preventDefault(); app.withFull(m, (x) => app.reply(x, app.repliesToAll(true))); }
+    else if (mod && k === "r") { e.preventDefault(); app.withFull(m, (x) => app.reply(x, app.repliesToAll(false))); }
     else if (mod && e.shiftKey && k === "f") { e.preventDefault(); app.withFull(m, (x) => app.forward(x)); }
     else if (mod && k === "f") { e.preventDefault(); app.focusSearch(); }
     else if (mod && k === "j") { e.preventDefault(); app.aiOpen = !app.aiOpen; }
@@ -185,6 +185,7 @@
     else if (mod && k === ",") { e.preventDefault(); app.settingsOpen = true; }
     else if (typing(e)) return;
     else if (mod && k === "z" && app.toast?.undo) { e.preventDefault(); app.toast.undo(); }
+    else if (mod && k === "z" && app.leaving) { e.preventDefault(); app.takeBack(); }
     else if (mod && k === "a") { e.preventDefault(); app.pickAll(); }
     else if (mod) return;
     else if (k === "escape" && app.picked.length) { e.preventDefault(); app.clearPicked(); }
@@ -276,6 +277,24 @@
 
 {#if app.question}{#key app.question}<Confirm />{/key}{/if}
 
+<!-- a sent message that can still be taken back. The seconds are not read out one by one -->
+{#if app.leaving && !app.draft}
+  {@const l = app.leaving}
+  <div class="toast leaving" class:above={app.toast} class:error={l.state === "failed"} use:offButtons role="status">
+    {#if l.state === "waiting"}
+      <span>{t("Message on its way")}</span>
+      <span class="left" aria-hidden="true">{t("{0} s", l.left)}</span>
+      <button class="undo" title="Ctrl+Z" onclick={() => app.takeBack()}>{t("Undo")}</button>
+      <button class="undo" onclick={() => app.sendNow()}>{t("Send now")}</button>
+    {:else if l.state === "sending"}
+      <div class="spinner"></div><span>{t("Sending…")}</span>
+    {:else}
+      <span>{t("Message not sent")}</span>
+      <button class="undo" onclick={() => app.takeBack()}>{t("Open it")}</button>
+    {/if}
+  </div>
+{/if}
+
 <!-- both regions are always there: a screen reader reads what appears inside them -->
 {#each ["status", "alert"] as const as role (role)}
   <div {role} aria-live={role === "alert" ? "assertive" : "polite"}>
@@ -365,6 +384,19 @@
     z-index: 100;
     white-space: pre-wrap;
     animation: toast var(--motion-slow) var(--ease-enter) backwards;
+  }
+  .leaving {
+    align-items: center;
+    padding-right: 12px;
+  }
+  .leaving .left {
+    min-width: 2.4em;
+    color: var(--text-2);
+    text-align: right;
+  }
+  /* a notice below it */
+  .leaving.above {
+    margin-bottom: 52px;
   }
   .toast span {
     max-height: 40vh;

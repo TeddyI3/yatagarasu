@@ -12,6 +12,7 @@
   import Icon from "./Icon.svelte";
   import ServiceFields from "./ServiceFields.svelte";
   import { ZOOMS } from "#lib/zoom.js";
+  import type { Prefs } from "#lib/prefs.js";
   import { t } from "#lib/i18n/index.js";
 
   const firstRun = !app.accounts.some((a) => a.hasSecret);
@@ -582,6 +583,20 @@
 
 <svelte:window onkeydown={onKey} />
 
+{#snippet choice<K extends keyof Prefs>(key: K, name: string, text: string, options: [Prefs[K], string][])}
+  <div class="about">
+    <div>
+      <b>{name}</b>
+      <small>{text}</small>
+    </div>
+    <div class="segmented small motion" role="group" aria-label={name}>
+      {#each options as [value, label] (value)}
+        <button class:on={app.prefs[key] === value} aria-pressed={app.prefs[key] === value} onclick={() => app.setPref(key, value)}>{label}</button>
+      {/each}
+    </div>
+  </div>
+{/snippet}
+
 <div class="backdrop" role="presentation" onclick={(e) => e.target === e.currentTarget && close()}>
   <div class="sheet" bind:this={sheet} use:modal role="dialog" aria-modal="true" aria-label={t("Settings")}>
     <header>
@@ -589,6 +604,7 @@
         <button class:on={tab === "account"} aria-current={tab === "account" ? "page" : undefined} onclick={() => show("account")}><Icon name="envelope" size={14} /> {t("Account")}</button>
         <button class:on={tab === "ai"} aria-current={tab === "ai" ? "page" : undefined} onclick={() => show("ai")}><Icon name="sparkles" size={14} /> {t("Assistant")}</button>
         <button class:on={tab === "general"} aria-current={tab === "general" ? "page" : undefined} onclick={() => show("general")}><Icon name="gear" size={14} /> {t("General")}</button>
+        <button class:on={tab === "mail"} aria-current={tab === "mail" ? "page" : undefined} onclick={() => show("mail")}><Icon name="inbox" size={14} /> {t("Reading and writing")}</button>
       </nav>
       {#if !firstRun}
         <button class="tb-btn close" aria-label={t("Close")} title={t("Close (Esc)")} onclick={close}><Icon name="close" size={16} /></button>
@@ -945,6 +961,11 @@
 
         <label class="style-label" for="ai-style">{t("Personal style")} <span>{t("(added to every request)")}</span></label>
         <textarea id="ai-style" class="field area" bind:value={aiStyle} placeholder={t("E.g. Be informal with colleagues, sign as “Alex”, short replies.")}></textarea>
+      {:else if tab === "mail"}
+        {@render choice("density", t("Message list"), t("Comfortable gives each message two lines, with the beginning of its text."), [["compact", t("Compact")], ["comfortable", t("Comfortable")]])}
+        {@render choice("markRead", t("Mark as read"), t("When a message you open stops being new. U changes it by hand at any time."), [["open", t("At once")], ["delay", t("After 2 seconds")], ["never", t("By hand")]])}
+        {@render choice("reply", t("Default reply"), t("What Ctrl+R and the bar under a message do. Ctrl+Shift+R does the other."), [["one", t("Reply")], ["all", t("Reply All")]])}
+        {@render choice("undoSend", t("Undo send"), t("How long a sent message waits, so that you can take it back. If you close Yatagarasu in the meantime, it leaves at once."), [["0", t("shortcuts|Off")], ["5", t("{0} s", 5)], ["10", t("{0} s", 10)], ["20", t("{0} s", 20)], ["30", t("{0} s", 30)]])}
       {:else}
         <label class="check big">
           <input type="checkbox" bind:checked={notifications} onchange={saveNotifications} />
@@ -1018,6 +1039,8 @@
             </button>
           {/if}
         </div>
+
+        {@render choice("theme", t("Theme"), t("“System” changes with your desktop."), [["system", t("System")], ["light", t("Light")], ["dark", t("Dark")]])}
 
         <div class="about">
           <div>
@@ -1736,6 +1759,10 @@
     margin-top: 14px;
     padding: 12px 4px 0;
     border-top: 0.5px solid var(--separator);
+  }
+  .about:first-child {
+    margin-top: 0;
+    border-top: 0;
   }
   .about div {
     flex: 1;

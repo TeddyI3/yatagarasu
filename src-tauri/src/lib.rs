@@ -11,6 +11,7 @@ mod export;
 mod idle;
 mod mail;
 mod notify;
+mod outbox;
 mod oauth;
 #[cfg(target_os = "linux")]
 mod renderer;
@@ -27,6 +28,7 @@ use config::{Account, AiProvider, AppConfig, AuthKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use tauri::{webview::NewWindowResponse, AppHandle, DragDropEvent, Emitter, Manager, State, Url, WindowEvent};
+use outbox::Outbox;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 type Res<T> = Result<T, String>;
@@ -1117,31 +1119,69 @@ fn remove_attachment(state: State<'_, AttachState>, token: String) {
 
 // ---------- sending and drafts ----------
 
+fn deliver(app: &AppHandle, message: &smtp::Outgoing) -> Res<()> {
+    let account = config::load().account(&message.account)?.clone();
+    let files = app.state::<AttachState>().resolve(&message.attachments)?;
+    let id = smtp::new_message_id(&account);
+    let email = smtp::build(&account, message, files, &id, false)?;
+    // the RFC 5322 copy is needed only if we have to put it in "Sent" ourselves
+    let keep_raw = !smtp::server_saves_sent(&account);
+    let raw = smtp::send(&account, &mail::creds_for(&account)?, &email, keep_raw)?;
+    drop(email);
+    // from here on the message has left: the errors below do not undo it
+    let st = app.state::<AttachState>();
+    message.attachments.iter().for_each(|t| st.remove(t));
+    let state = imap(app);
+    if let Some(raw) = raw {
+        let known = roles(app, &account.id);
+        let _ = state.with_lane(&account.id, mail::Lane::Background, |s| mail::append_sent(s, &raw, &known));
+    }
+    if let (Some(uid), Some(folder)) = (message.draft_uid, message.draft_folder.as_deref()) {
+        let _ = state.with(&account.id, |s| mail::delete_uid(s, folder, uid));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn send_message(app: AppHandle, message: smtp::Outgoing) -> Res<()> {
+    blocking(move || deliver(&app, &message)).await
+}
+
+/// "Undo send": the page counts the seconds, the message waits in `Outbox`.
+#[tauri::command]
+async fn hold_message(app: AppHandle, message: smtp::Outgoing) -> Res<()> {
     blocking(move || {
+        // what is wrong with it (an address, a missing file) is said now, with the message still open
         let account = config::load().account(&message.account)?.clone();
         let files = app.state::<AttachState>().resolve(&message.attachments)?;
-        let id = smtp::new_message_id(&account);
-        let email = smtp::build(&account, &message, files, &id, false)?;
-        // the RFC 5322 copy is needed only if we have to put it in "Sent" ourselves
-        let keep_raw = !smtp::server_saves_sent(&account);
-        let raw = smtp::send(&account, &mail::creds_for(&account)?, &email, keep_raw)?;
-        drop(email);
-        // from here on the message has left: the errors below do not undo it
-        let st = app.state::<AttachState>();
-        message.attachments.iter().for_each(|t| st.remove(t));
-        let state = imap(&app);
-        if let Some(raw) = raw {
-            let known = roles(&app, &account.id);
-            let _ = state.with_lane(&account.id, mail::Lane::Background, |s| mail::append_sent(s, &raw, &known));
-        }
-        if let (Some(uid), Some(folder)) = (message.draft_uid, message.draft_folder.as_deref()) {
-            let _ = state.with(&account.id, |s| mail::delete_uid(s, folder, uid));
-        }
-        Ok(())
+        smtp::build(&account, &message, files, &smtp::new_message_id(&account), false)?;
+        app.state::<Outbox<smtp::Outgoing>>().hold(message)
     })
     .await
+}
+
+#[tauri::command]
+async fn release_message(app: AppHandle) -> Res<()> {
+    blocking(move || app.state::<Outbox<smtp::Outgoing>>().release(|m| deliver(&app, m)).unwrap_or(Ok(()))).await
+}
+
+#[tauri::command]
+fn take_back_message(outbox: State<'_, Outbox<smtp::Outgoing>>) -> bool {
+    outbox.take_back()
+}
+
+/// The app is closing with a message still here: it leaves now. If it cannot, it goes to Drafts, and a
+/// notification says so: the window is no longer there to do it.
+fn send_before_exit(app: &AppHandle) {
+    let outbox = app.state::<Outbox<smtp::Outgoing>>();
+    outbox.release(|m| {
+        if let Err(e) = deliver(app, m) {
+            let kept = store_draft(app, m).is_ok();
+            let title = if kept { i18n::t("Message not sent: it is in Drafts") } else { i18n::t("Message not sent") };
+            notify::send(title, &format!("{} · {e}", m.subject), "drafts");
+        }
+    });
+    outbox.wait_idle(std::time::Duration::from_secs(60));
 }
 
 #[derive(Serialize)]
@@ -1151,21 +1191,21 @@ struct DraftSaved {
     uid: Option<u32>,
 }
 
+fn store_draft(app: &AppHandle, message: &smtp::Outgoing) -> Res<DraftSaved> {
+    let account = config::load().account(&message.account)?.clone();
+    let files = app.state::<AttachState>().resolve(&message.attachments)?;
+    let id = smtp::new_message_id(&account);
+    let raw = smtp::build(&account, message, files, &id, true)?.formatted();
+    let known = roles(app, &account.id);
+    // background connection: autosave (even with heavy attachments) does
+    // not block clicks
+    let (folder, uid) = imap(app).with_lane(&account.id, mail::Lane::Background, |s| mail::save_draft(s, &raw, &id, message.draft_uid, &known))?;
+    Ok(DraftSaved { folder, uid })
+}
+
 #[tauri::command]
 async fn save_draft(app: AppHandle, message: smtp::Outgoing) -> Res<DraftSaved> {
-    blocking(move || {
-        let account = config::load().account(&message.account)?.clone();
-        let files = app.state::<AttachState>().resolve(&message.attachments)?;
-        let id = smtp::new_message_id(&account);
-        let raw = smtp::build(&account, &message, files, &id, true)?.formatted();
-        let known = roles(&app, &account.id);
-        // background connection: autosave (even with heavy attachments) does
-        // not block clicks
-        let (folder, uid) =
-            imap(&app).with_lane(&account.id, mail::Lane::Background, |s| mail::save_draft(s, &raw, &id, message.draft_uid, &known))?;
-        Ok(DraftSaved { folder, uid })
-    })
-    .await
+    blocking(move || store_draft(&app, &message)).await
 }
 
 // ---------- AI ----------
@@ -1355,6 +1395,7 @@ pub fn run() {
         .manage(cache::Cache::open_default())
         .manage(Prefetching::default())
         .manage(OpenMessages::default())
+        .manage(Outbox::<smtp::Outgoing>::default())
         .manage(ai::AiState::default())
         .manage(AttachState::default())
         .manage(idle::Watchers::default())
@@ -1407,6 +1448,9 @@ pub fn run() {
             message_attachments,
             remove_attachment,
             send_message,
+            hold_message,
+            release_message,
+            take_back_message,
             save_draft,
             oauth_import_google,
             oauth_set_microsoft,
@@ -1425,11 +1469,19 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while starting Yatagarasu")
-        .run(|_app, _event| {
-            #[cfg(target_os = "linux")]
-            if let tauri::RunEvent::Exit = _event {
-                renderer::survived();
+        .run(|app, event| match event {
+            // a sent message is still here: first it leaves (the second time the outbox is empty)
+            tauri::RunEvent::ExitRequested { api, code, .. } if app.state::<Outbox<smtp::Outgoing>>().busy() => {
+                api.prevent_exit();
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    send_before_exit(&app);
+                    app.exit(code.unwrap_or(0));
+                });
             }
+            #[cfg(target_os = "linux")]
+            tauri::RunEvent::Exit => renderer::survived(),
+            _ => {}
         });
 }
 

@@ -9,6 +9,7 @@
 //   ai=ok|none|empty|missing|error|service             sandbox=0         no bubblewrap
 //   key=good|bad|none   key of the service (ai=service)   net=0          the service cannot be reached
 //   cli=none            no AI program installed        inline=slow       images that never arrive
+//   sendfails=1         a message that waited (undo send) does not leave
 //   offline=<ids|all>   accounts whose server does not answer (after window.__mock.latency ms, 120)
 //   nocache=<ids|all>   accounts of which nothing is saved here       unsaved=<folder>   a folder never opened
 //   triage=1            messages already sorted by AI  update=1         a new version to install
@@ -290,6 +291,13 @@
     save_preferences: async ({ notifications }) => void (config.notifications = notifications),
     save_draft: async () => (await wait(Number(q.get("slowsend") ?? 0)), { folder: "Drafts", uid: 77 }),
     send_message: async () => (await wait(Number(q.get("slowsend") ?? 0)), null),
+    hold_message: async () => void (window.__mock.held = true),
+    release_message: async () => {
+      window.__mock.held = false;
+      await wait(Number(q.get("slowsend") ?? 0));
+      if (q.get("sendfails")) throw "The server refused the message";
+    },
+    take_back_message: async () => window.__mock.held && !(window.__mock.held = false),
     pick_attachments: async () => [{ token: "t1", name: "map.png", mime: "image/png", size: 52000 }],
     message_attachments: async () => [],
     save_attachment: async () => "~/Downloads/poster-v2.pdf",

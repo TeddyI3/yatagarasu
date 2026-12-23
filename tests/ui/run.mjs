@@ -605,6 +605,126 @@ describe("the interface", { concurrency: WINDOWS * 2, skip }, () => {
     await appears(b, "[role=dialog] .frow");
     assert.equal(await b.js(() => document.querySelector(".frow input").value), "news@cedarbooks.example");
   });
+  ui("a slow message: its header at once, lines in place of the text, then the text at its height", "dark", async (b) => {
+    await b.load("accounts=1&slow=700&body=newsletter");
+    const subject = await text(b, ".list .item .subject");
+    await b.click(".list .item");
+    await appears(b, ".reader .lines");
+    assert.equal(await text(b, ".reader h1"), subject);
+    assert.equal(await there(b, ".reader .card.open .head"), true);
+    assert.equal(await there(b, ".reader iframe"), false);
+    const before = await b.js(() => document.querySelector(".unfold").offsetHeight);
+    // the height goes one way, from the lines to the message
+    await b.js(() => {
+      const box = document.querySelector(".unfold");
+      window.__heights = [];
+      const look = () => (window.__heights.push(box.offsetHeight), requestAnimationFrame(look));
+      look();
+    });
+    await b.until(() => document.querySelector(".unfold .content.open"));
+    await b.settle();
+    const { heights, full, frame } = await b.js(() => ({ heights: window.__heights, full: document.querySelector(".unfold").offsetHeight, frame: document.querySelector(".reader iframe").offsetHeight }));
+    assert.ok(full > before && full >= frame, `${before} → ${full}, email ${frame}`);
+    assert.ok(heights.every((h, i) => !i || h >= heights[i - 1]), heights.join(" "));
+    assert.ok(new Set(heights).size > 3, `it grows a little at a time: ${[...new Set(heights)].join(" ")}`);
+    await goes(b, ".reader .lines");
+  });
+  ui("reduced motion: a message opens without moving", "light", async (b) => {
+    await b.load("accounts=1&slow=300&ls.motion=reduced");
+    await b.click(".list .item");
+    await appears(b, ".reader .lines");
+    await b.until(() => document.querySelector(".unfold .content.open"));
+    assert.equal(await b.js(() => document.querySelector(".unfold").getAnimations().length), 0);
+    await goes(b, ".reader .lines");
+  });
+  ui("the theme chosen wins over the system's, in the emails too", "dark", async (b) => {
+    await b.load("accounts=1");
+    await read()(b);
+    const look = () => b.js(() => [document.documentElement.dataset.theme, getComputedStyle(document.documentElement).colorScheme, getComputedStyle(document.querySelector(".reader iframe").contentDocument.documentElement).colorScheme]);
+    assert.deepEqual(await look(), ["dark", "dark", "dark"]);
+    await settings(b, "General");
+    await press(b, "Light", "[role=dialog]");
+    await b.until(() => {
+      const page = document.querySelector(".reader iframe").contentDocument?.documentElement;
+      return page && getComputedStyle(page).colorScheme === "light";
+    });
+    assert.deepEqual(await look(), ["light", "light", "light"]);
+    assert.equal(await b.js(() => localStorage.getItem("theme")), "light");
+    await press(b, "System", "[role=dialog]");
+    assert.equal(await b.js(() => document.documentElement.dataset.theme), "dark");
+    assert.equal(await b.js(() => localStorage.getItem("theme")), null);
+  });
+  ui("comfortable list: two lines, and the place is kept", "light", async (b) => {
+    await b.load("n=200");
+    const top = () => b.js(() => {
+      const s = document.querySelector(".list .scroller").getBoundingClientRect();
+      return document.elementFromPoint(s.x + 100, s.y + 5)?.closest(".item")?.dataset.key;
+    });
+    await b.js(() => (document.querySelector(".list .scroller").scrollTop = 34 * 30 + 4));
+    await b.settle();
+    const first = await top();
+    await settings(b, "Reading and writing");
+    await press(b, "Comfortable", "[role=dialog]");
+    await b.keys(KEY.esc);
+    await goes(b, "[role=dialog]");
+    await b.settle();
+    assert.equal(await b.js(() => document.querySelector(".list .item").offsetHeight), 54);
+    assert.equal(await there(b, ".list .item .preview"), true);
+    assert.equal(await top(), first);
+  });
+  ui("a message is marked as read only by hand, if asked", "dark", async (b) => {
+    await b.load("accounts=1&ls.markRead=never");
+    await read()(b);
+    assert.equal((await calls(b, "get_message"))[0].peek, true);
+    assert.equal(await there(b, ".list .item.unread"), true);
+    assert.deepEqual(await calls(b, "set_flag"), []);
+    await b.load("accounts=1&ls.markRead=delay");
+    await read()(b);
+    assert.deepEqual(await calls(b, "set_flag"), []);
+    await b.until(() => window.__calls.some(([n, a]) => n === "set_flag" && a.flag === "seen" && a.on));
+  });
+  ui("default reply: Ctrl+R answers everybody, Ctrl+Shift+R one", "light", async (b) => {
+    await b.load("accounts=1&ls.reply=all");
+    await read()(b);
+    assert.equal(await text(b, ".reply-to"), "Reply to everyone");
+    assert.match(await b.js(() => document.querySelector(".head [aria-label='Reply All']").title), /\(Ctrl\+R\)/);
+    assert.match(await b.js(() => document.querySelector(".head [aria-label=Reply]").title), /\(Ctrl\+Shift\+R\)/);
+  });
+  ui("undo send: the message waits, comes back whole, and leaves only once", "dark", async (b) => {
+    await b.load("ls.undoSend=5");
+    await compose(b, "mara@example.net");
+    await fill(b, "textarea.body", "hello");
+    await ctrl(b, KEY.enter);
+    await goes(b, "[role=dialog]");
+    await appears(b, ".leaving");
+    assert.equal((await calls(b, "hold_message")).length, 1);
+    await ctrl(b, "z");
+    await appears(b, "[role=dialog] .frow");
+    await goes(b, ".leaving");
+    assert.deepEqual(await b.js(() => [document.querySelector(".frow input").value, document.querySelector("textarea.body").value]), ["mara@example.net", "hello"]);
+    // nothing was changed since, but it is not saved anywhere
+    await b.keys(KEY.esc);
+    await appears(b, ".closing");
+    await press(b, "Cancel", ".closing");
+    await ctrl(b, KEY.enter);
+    await press(b, "Send now", ".leaving");
+    await goes(b, ".leaving");
+    await b.wait(300);
+    assert.equal((await calls(b, "release_message")).length, 1);
+    assert.deepEqual(await calls(b, "send_message"), []);
+  });
+  ui("undo send: a message that does not leave is still there", "light", async (b) => {
+    await b.load("ls.undoSend=5&sendfails=1");
+    await compose(b, "mara@example.net");
+    await fill(b, "textarea.body", "hello");
+    await ctrl(b, KEY.enter);
+    await press(b, "Send now", ".leaving");
+    await b.until(() => /not sent/.test(document.querySelector(".leaving")?.innerText));
+    assert.equal((await calls(b, "save_draft")).length, 1);
+    await press(b, "Open it", ".leaving");
+    await appears(b, "[role=dialog] .frow");
+    assert.equal(await b.js(() => document.querySelector("textarea.body").value), "hello");
+  });
   ui("a message that does not load says so, with no other in its place", "light", async (b) => {
     await b.load("accounts=1&failget=999");
     await read()(b);
@@ -1108,7 +1228,7 @@ describe("the interface", { concurrency: WINDOWS * 2, skip }, () => {
     assert.equal(await now(), "smooth");
     await settings(b, "General");
     assert.deepEqual(await pressed(), [["Smooth animations", "true"], ["Reduced motion", "false"]]);
-    assert.deepEqual(await times(), [200, 120]);
+    assert.deepEqual(await times(), [200, 160]); // the color a button had fades; the new one is there at once
     await press(b, "Reduced motion");
     assert.equal(await now(), "reduced");
     assert.deepEqual(await pressed(), [["Smooth animations", "false"], ["Reduced motion", "true"]]);

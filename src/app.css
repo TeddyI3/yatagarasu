@@ -29,6 +29,8 @@
   --shadow-card: 0 0 0 1px oklch(0.1408 0.0044 285 / 0.07), 0 1px 2px oklch(0.1408 0.0044 285 / 0.04), 0 2px 6px oklch(0.1408 0.0044 285 / 0.03);
   /* the edge of a card as tall as an email: see .open in Reader.svelte */
   --shadow-tall: 0 0 0 1px oklch(0.1408 0.0044 285 / 0.09);
+  /* lines in place of a text that is loading, on a card */
+  --skeleton: oklch(0.9 0.004 285);
   --scrim: oklch(0.1408 0.0044 285 / 0.14);
   /* account marks: a dot or a letter, never a fill */
   --acct-1: oklch(0.56 0.115 233);
@@ -67,12 +69,15 @@
   --radius: 12px;
 
   /* Motion (src/lib/motion.ts picks smooth or reduced). Components use these, never values of their own:
-     fast for hover and menus, normal for popovers and what folds, slow for windows and panels. */
+     fast for menus, normal for popovers and what folds, slow for windows and panels, open for a message
+     that grows to its height. --motion-leave is for the colors of what the pointer has left (see below). */
   --motion-fast: 120ms;
   --motion-normal: 160ms;
   --motion-slow: 200ms;
+  --motion-open: 340ms;
   --ease-enter: cubic-bezier(0.16, 1, 0.3, 1); /* what appears */
   --ease-standard: cubic-bezier(0.4, 0, 0.2, 1); /* what goes back and forth */
+  --motion-leave: var(--motion-normal) var(--ease-standard);
   --enter-fade: motion-fade var(--motion-normal) var(--ease-enter) backwards;
   --enter-pop: motion-rise var(--motion-normal) var(--ease-enter) backwards;
   --enter-sheet: motion-rise var(--motion-slow) var(--ease-enter) backwards;
@@ -80,53 +85,60 @@
   color-scheme: light;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --chrome: oklch(0.18 0.006 285);
-    --chrome-hover: oklch(0.208 0.006 285);
-    --chrome-selected: oklch(0.235 0.006 285);
-    --island: oklch(0.215 0.006 285);
-    --card: oklch(0.247 0.006 285);
-    --raised: oklch(0.2394 0.0058 285);
-    --raised-selected: oklch(0.3063 0.0053 285);
-    --primary: oklch(0.9467 0.0027 285);
-    --on-primary: oklch(0.1408 0.0044 285);
-    --thumb: oklch(0.35 0.0069 285);
-    --accent-text: oklch(0.8514 0.0743 280);
-    --accent-on-soft: oklch(0.8387 0.081 280);
-    --success: oklch(0.835 0.0861 163.1);
-    --warning: oklch(0.8499 0.1222 80.6);
-    --danger-soft: oklch(0.31 0.075 20 / 0.55);
-    --shadow-card: 0 0 0 1px oklch(1 0 0 / 0.06), inset 0 1px 0 oklch(1 0 0 / 0.03), 0 1px 2px oklch(0 0 0 / 0.3);
-    --shadow-tall: 0 0 0 1px oklch(1 0 0 / 0.06);
-    --scrim: oklch(0 0 0 / 0.6);
-    --acct-1: oklch(0.8 0.12 233);
-    --acct-2: oklch(0.72 0.17 45);
-    --acct-3: oklch(0.86 0.17 115);
-    --acct-4: oklch(0.6 0.17 320);
-    --acct-5: oklch(0.76 0.142 22);
-    --acct-6: oklch(0.76 0.15 80);
-    --acct-ink: oklch(0.16 0.01 285);
+/* data-theme is the theme of the system, or the one chosen in the settings (applyTheme in state.svelte.ts) */
+:root[data-theme="dark"] {
+  --chrome: oklch(0.18 0.006 285);
+  --chrome-hover: oklch(0.208 0.006 285);
+  --chrome-selected: oklch(0.235 0.006 285);
+  --island: oklch(0.215 0.006 285);
+  --card: oklch(0.247 0.006 285);
+  --raised: oklch(0.2394 0.0058 285);
+  --raised-selected: oklch(0.3063 0.0053 285);
+  --primary: oklch(0.9467 0.0027 285);
+  --on-primary: oklch(0.1408 0.0044 285);
+  --thumb: oklch(0.35 0.0069 285);
+  --accent-text: oklch(0.8514 0.0743 280);
+  --accent-on-soft: oklch(0.8387 0.081 280);
+  --success: oklch(0.835 0.0861 163.1);
+  --warning: oklch(0.8499 0.1222 80.6);
+  --danger-soft: oklch(0.31 0.075 20 / 0.55);
+  --shadow-card: 0 0 0 1px oklch(1 0 0 / 0.06), inset 0 1px 0 oklch(1 0 0 / 0.03), 0 1px 2px oklch(0 0 0 / 0.3);
+  --shadow-tall: 0 0 0 1px oklch(1 0 0 / 0.06);
+  --skeleton: oklch(0.345 0.006 285);
+  --scrim: oklch(0 0 0 / 0.6);
+  --acct-1: oklch(0.8 0.12 233);
+  --acct-2: oklch(0.72 0.17 45);
+  --acct-3: oklch(0.86 0.17 115);
+  --acct-4: oklch(0.6 0.17 320);
+  --acct-5: oklch(0.76 0.142 22);
+  --acct-6: oklch(0.76 0.15 80);
+  --acct-ink: oklch(0.16 0.01 285);
 
-    --accent: oklch(0.6653 0.1809 280);
-    --accent-fg: oklch(0.1408 0.0044 285);
-    --ai-1: #ff9f0a;
-    --ai-2: #ff5a7a;
-    --ai-3: #cf7dfa;
-    --ai-4: #4aa3ff;
-    --accent-soft: oklch(0.247 0.0613 280);
-    --bg-input: oklch(0.247 0.006 285);
-    --bg-hover: oklch(0.247 0.006 285);
-    --bg-selected-muted: oklch(0.265 0.006 285);
-    --text: oklch(0.9764 0.0013 285);
-    --text-2: oklch(0.9073 0.0027 285);
-    --text-3: oklch(0.72 0.005 285);
-    --separator: oklch(0.2815 0.0055 285);
-    --separator-strong: oklch(0.3528 0.0054 285);
-    --field-edge: oklch(0.61 0.008 285);
-    --shadow-sheet: 0 0 0 1px oklch(1 0 0 / 0.08), 0 4px 10px oklch(0 0 0 / 0.35), 0 16px 40px oklch(0 0 0 / 0.45);
-    --danger: oklch(0.8551 0.0789 16.9);
-    --flag: oklch(0.86 0.17 88);
+  --accent: oklch(0.6653 0.1809 280);
+  --accent-fg: oklch(0.1408 0.0044 285);
+  --ai-1: #ff9f0a;
+  --ai-2: #ff5a7a;
+  --ai-3: #cf7dfa;
+  --ai-4: #4aa3ff;
+  --accent-soft: oklch(0.247 0.0613 280);
+  --bg-input: oklch(0.247 0.006 285);
+  --bg-hover: oklch(0.247 0.006 285);
+  --bg-selected-muted: oklch(0.265 0.006 285);
+  --text: oklch(0.9764 0.0013 285);
+  --text-2: oklch(0.9073 0.0027 285);
+  --text-3: oklch(0.72 0.005 285);
+  --separator: oklch(0.2815 0.0055 285);
+  --separator-strong: oklch(0.3528 0.0054 285);
+  --field-edge: oklch(0.61 0.008 285);
+  --shadow-sheet: 0 0 0 1px oklch(1 0 0 / 0.08), 0 4px 10px oklch(0 0 0 / 0.35), 0 16px 40px oklch(0 0 0 / 0.45);
+  --danger: oklch(0.8551 0.0789 16.9);
+  --flag: oklch(0.86 0.17 88);
+  color-scheme: dark;
+}
+/* until the script has said it: no white flash */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    --chrome: oklch(0.18 0.006 285);
     color-scheme: dark;
   }
 }
@@ -244,7 +256,7 @@ kbd {
   border-radius: 6px;
   color: var(--text-2);
   font-weight: 500;
-  transition: background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
+  transition: background-color var(--motion-leave), color var(--motion-leave);
 }
 .tb-btn:hover:not(:disabled) {
   background: var(--bg-hover);
@@ -272,7 +284,7 @@ kbd {
   background: none;
   font-weight: 500;
   box-shadow: inset 0 0 0 1px var(--separator-strong);
-  transition: background var(--motion-fast) var(--ease-standard);
+  transition: background-color var(--motion-leave);
 }
 .btn:hover:not(:disabled) {
   background: var(--bg-hover);
@@ -374,6 +386,12 @@ html[data-motion="reduced"] *::after {
 html[data-motion="reduced"] .spinner {
   animation-duration: 0.8s !important;
   animation-iteration-count: infinite !important;
+}
+
+/* The pointer is answered at once, and what it leaves fades: a row that also fades in is always a
+   little behind the hand. The same for what the keyboard or a click has just chosen. */
+button:is(:hover, :active, .active, .on, .selected) {
+  transition-duration: 0s !important;
 }
 
 /* Entrances. Only transform and opacity, which are composited without layout; no scale, no bounce.

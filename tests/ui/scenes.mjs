@@ -55,6 +55,8 @@ const open = (title) => async (b) => {
 export const scenes = {
   mail: { run: read() },
   "mail-nothing-open": {},
+  "mail-comfortable": { load: "ls.density=comfortable", run: read() },
+  "mail-opening": { load: "accounts=1&slow=60000", run: async (b) => (await b.click(row(1)), await b.until(() => document.querySelector(".reader .lines")), await b.wait(400)) },
   "mail-newsletter": { load: "accounts=1&body=newsletter", run: read() },
   "mail-original-colors": { load: "accounts=1&body=newsletter", run: async (b) => (await read()(b), await b.js(() => document.querySelector(".colors button")?.click())) }, // the button is there in the dark theme only
   "mail-plain": { load: "accounts=1", run: read(4) },

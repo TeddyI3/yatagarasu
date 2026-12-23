@@ -9,6 +9,7 @@ import {
   type FullMessage,
   type MessagePage,
   type MessageSummary,
+  type Outgoing,
   type PublicAccount,
   type Role,
   type UpdateInfo,
@@ -18,6 +19,7 @@ import { locale, t, tn } from "./i18n";
 import { isColor } from "./colors";
 import { inkOn } from "./ink";
 import { getMotion } from "./motion";
+import { isDark, loadPrefs, savePref, type Prefs } from "./prefs";
 import type { Target } from "./tray";
 import { parseSidebar, toggleFolded, toggleMini, withScope, SIDEBAR_KEY, type SidebarPrefs } from "./sidebar";
 import { nextZoom, parseZoom } from "./zoom";
@@ -46,7 +48,23 @@ export interface Draft {
   /** draft on the server to replace / delete when sending */
   draftUid: number | null;
   draftFolder: string | null;
+  /** back in the composer after "Send": closing it must ask, even if nothing is changed */
+  unsaved?: boolean;
 }
+
+/** A sent message that can still be taken back, or that did not leave. */
+export interface Leaving {
+  draft: Draft;
+  message: Outgoing;
+  /** seconds left */
+  left: number;
+  state: "waiting" | "sending" | "failed";
+}
+
+/** how long a message is open before it counts as read, if the user wants a delay */
+const READ_AFTER = 2000;
+/** the previous message stays this long while the next one loads: a saved one is there sooner */
+const STALE = 90;
 
 /** What the list shows: a folder of an account or the unified mailbox. */
 export type View = { kind: "folder"; account: string; path: string } | { kind: "unified" };
@@ -157,6 +175,9 @@ class AppState {
   message = $state.raw<FullMessage | null>(null);
   /** why the selected message did not load */
   messageError = $state<string | null>(null);
+  /** the selected message as the list knows it, shown while the rest loads; null if it is not in a list */
+  opening = $state.raw<MessageSummary | null>(null);
+  private readTimer: ReturnType<typeof setTimeout> | undefined;
   private staleTimer: ReturnType<typeof setTimeout> | undefined;
   /** other messages of the same conversation */
   thread = $state.raw<MessageSummary[]>([]);
@@ -184,7 +205,7 @@ class AppState {
     this.paletteOpen = true;
   }
   /** tab shown when Settings opens */
-  settingsTab = $state<"account" | "ai" | "general">("account");
+  settingsTab = $state<"account" | "ai" | "general" | "mail">("account");
   aiOpen = $state(false);
   /** width of the window, for the panes that fit (App.svelte) */
   width = $state(innerWidth);
@@ -364,6 +385,27 @@ class AppState {
     this.notify(t("Zoom {0}%", Math.round(this.zoomNow * 100)));
   }
 
+  prefs = $state<Prefs>(loadPrefs());
+  setPref<K extends keyof Prefs>(key: K, value: Prefs[K]) {
+    this.prefs[key] = value;
+    savePref(key, value);
+    if (key === "theme") this.applyTheme();
+  }
+
+  /** the theme on screen */
+  dark = $state(false);
+  private systemDark = matchMedia("(prefers-color-scheme: dark)");
+  /** The page first: who reads `dark` also reads the colors from the page. */
+  private applyTheme() {
+    const dark = isDark(this.prefs.theme, this.systemDark.matches);
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+    this.dark = dark;
+  }
+  startTheme() {
+    this.applyTheme();
+    this.systemDark.addEventListener("change", () => this.applyTheme());
+  }
+
   setLetters(on: boolean) {
     this.letters = on;
     localStorage.setItem("letters", on ? "on" : "off");
@@ -530,6 +572,9 @@ class AppState {
     if (this.updating) return;
     this.updating = true;
     try {
+      // the restart does not wait for a message that can still be taken back
+      await this.sendNow();
+      if (this.leaving) return;
       await api.updateInstall();
     } catch (e) {
       this.notify(errorText(e), "error");
@@ -951,15 +996,19 @@ class AppState {
   }
 
   private deselect() {
+    clearTimeout(this.readTimer);
     this.selected = null;
+    this.opening = null;
     this.message = null;
     this.messageError = null;
     this.thread = [];
   }
 
-  async select(m: MessageRef) {
+  async select(m: MessageRef | MessageSummary) {
     const key = msgKey(m);
     this.selected = key;
+    this.opening = "subject" in m ? m : (this.messages.find((x) => msgKey(x) === key) ?? null);
+    clearTimeout(this.readTimer);
     this.messageError = null;
     this.loadingMessage = true;
     // the previous message leaves at once only if this one is slow: moving
@@ -969,14 +1018,16 @@ class AppState {
       if (this.selected !== key || this.current) return;
       this.message = null;
       this.thread = [];
-    }, 150);
+    }, STALE);
     try {
-      const msg = await api.getMessage(m.account, m.folder, m.uid);
+      const msg = await this.getMessage(m);
       if (this.selected !== key) return;
       this.message = msg;
       this.thread = [];
       const s = this.messages.find((x) => msgKey(x) === key);
-      if (s && !s.seen) {
+      if (this.prefs.markRead === "delay") {
+        this.readTimer = setTimeout(() => this.current && msgKey(this.current) === key && this.toggleSeen(m, true), READ_AFTER);
+      } else if (s && !s.seen && this.prefs.markRead === "open") {
         this.patchMessage(key, { seen: true });
         const f = this.folderOf(m.account, m.folder);
         if (f && f.unread > 0) f.unread--;
@@ -992,6 +1043,11 @@ class AppState {
     } finally {
       if (this.selected === key) this.loadingMessage = false;
     }
+  }
+
+  /** The backend marks a message as read when it is opened, unless the user wants it otherwise. */
+  private getMessage(m: MessageRef) {
+    return api.getMessage(m.account, m.folder, m.uid, this.prefs.markRead !== "open");
   }
 
   /**
@@ -1464,6 +1520,76 @@ class AppState {
     };
   }
 
+  // ---------- sending ----------
+
+  /** the message that was sent and can still be taken back */
+  leaving = $state<Leaving | null>(null);
+  private leaveTimer: ReturnType<typeof setInterval> | undefined;
+  private departure = Promise.resolve();
+
+  /** Undo send: the backend has the message, and here the seconds go by. */
+  async sendLater(draft: Draft, message: Outgoing) {
+    // one at a time: the one before does not wait any longer
+    await this.sendNow();
+    if (this.leaving) throw t("The previous message was not sent. Open it first.");
+    await api.holdMessage(message);
+    this.toast = null; // from here on Ctrl+Z is for this message
+    const end = Date.now() + Number(this.prefs.undoSend) * 1000;
+    const left = () => Math.max(0, Math.ceil((end - Date.now()) / 1000));
+    this.leaving = { draft, message, left: left(), state: "waiting" };
+    this.leaveTimer = setInterval(() => {
+      if (this.leaving?.state !== "waiting") return clearInterval(this.leaveTimer);
+      this.leaving.left = left();
+      if (!this.leaving.left) this.sendNow();
+    }, 250);
+  }
+
+  /** The waiting message leaves, if there is one. If it cannot, it stays in `leaving` and in Drafts. */
+  sendNow() {
+    if (this.leaving?.state === "waiting") this.departure = this.depart(this.leaving);
+    return this.departure;
+  }
+  private async depart(l: Leaving) {
+    clearInterval(this.leaveTimer);
+    l.state = "sending";
+    try {
+      await api.releaseMessage();
+      this.leaving = null;
+      this.sent(l.draft);
+    } catch (e) {
+      l.state = "failed";
+      this.notify(errorText(e), "error");
+      try {
+        const r = await api.saveDraft(l.message);
+        l.draft.draftFolder = r.folder;
+        l.draft.draftUid = r.uid;
+      } catch {
+        /* the same server, probably: the message is still here */
+      }
+    }
+  }
+
+  /** "Undo", or "Open" for a message that did not leave: back in the composer. */
+  async takeBack() {
+    const l = this.leaving;
+    if (!l || l.state === "sending" || this.draft) return;
+    clearInterval(this.leaveTimer);
+    if (l.state === "waiting" && !(await api.takeBackMessage())) {
+      this.leaving = null;
+      return this.notify(t("Too late: the message has left"), "error");
+    }
+    this.leaving = null;
+    this.draft = { ...l.draft, unsaved: true };
+  }
+
+  /** What follows a message that has left. */
+  sent(d: Draft) {
+    const ctx = d.context;
+    if (ctx && !ctx.draft && d.inReplyTo) api.setFlag(ctx.account, ctx.folder, ctx.uid, "answered", true).catch(() => {});
+    this.notify(t("Message sent"));
+    if (d.draftUid !== null && this.viewRole === "drafts") this.loadMessages(true);
+  }
+
   /** Adds attachments to the open composer (or opens a new one). */
   attach(refs: AttachmentRef[]) {
     if (!this.draft) this.compose();
@@ -1484,11 +1610,20 @@ class AppState {
   async fullMessage(m: { account: string; folder: string; uid: number }): Promise<FullMessage | null> {
     if (this.message && msgKey(this.message) === msgKey(m)) return this.message;
     try {
-      return await api.getMessage(m.account, m.folder, m.uid);
+      return await this.getMessage(m);
     } catch (e) {
       this.notify(errorText(e), "error");
       return null;
     }
+  }
+
+  /** Does Ctrl+R (or, with Shift, Ctrl+Shift+R) answer everybody? */
+  repliesToAll(shift: boolean) {
+    return (this.prefs.reply === "all") !== shift;
+  }
+  /** The keys of "Reply" or "Reply All", as they are now. */
+  replyKeys(all: boolean) {
+    return this.repliesToAll(false) === all ? ["Ctrl", "R"] : ["Ctrl", "Shift", "R"];
   }
 
   reply(m: FullMessage, all = false) {

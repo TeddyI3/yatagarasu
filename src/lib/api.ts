@@ -378,6 +378,11 @@ export const api = {
     invoke<AttachmentRef[]>("message_attachments", { account, folder, uid }),
   removeAttachment: (token: string) => invoke<void>("remove_attachment", { token }),
   sendMessage: (message: Outgoing) => invoke<void>("send_message", { message }),
+  /** Undo send: the backend keeps the message until it is released or taken back, and sends it if the app closes. */
+  holdMessage: (message: Outgoing) => invoke<void>("hold_message", { message }),
+  releaseMessage: () => invoke<void>("release_message"),
+  /** false: too late, it has already left */
+  takeBackMessage: () => invoke<boolean>("take_back_message"),
   saveDraft: (message: Outgoing) => invoke<{ folder: string; uid: number | null }>("save_draft", { message }),
   aiRun: (id: string, providerId: string | null, prompt: string) =>
     invoke<void>("ai_run", { id, providerId, prompt }),
