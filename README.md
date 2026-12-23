@@ -1,7 +1,8 @@
 # Yatagarasu 🐦‍⬛
 
-A desktop mail and calendar client for Linux, with an AI assistant that works with **any command-line
-AI**: Claude Code, Codex, Antigravity, Gemini, Ollama, llm, aichat, OpenCode… local or remote.
+A desktop mail and calendar client for Linux, with an AI assistant that works with **the AI you choose**:
+a service with your API key (Anthropic, OpenAI, Google Gemini, or any compatible with OpenAI, also on your computer), or
+any command-line AI (Claude Code, Codex, Antigravity, Gemini, Ollama, llm, aichat, OpenCode…).
 
 Stack: **Tauri 2** (Rust) + **Svelte 5** (Vite, no SvelteKit: a single screen). Native system title bar.
 The interface is in English and Italian, chosen from the system language.
@@ -152,26 +153,70 @@ sidebar and then of the list: `Ctrl+B` and `Ctrl+F` bring them back.
 
 ## Connecting an AI
 
-Settings → **Assistant**. Yatagarasu recognizes the CLIs already installed and offers them with one click
-("Found on this computer"); at the first launch it configures the one it finds. You can keep more than one and
-choose which to use from the assistant panel each time.
+Settings → **Assistant** → **Add provider**. No provider is required over another, and none needs the others. There are
+two kinds:
 
-The assistant opens from the toolbar of the message, or with `Ctrl+J`. Before any request it says, from the
-configuration and from what is installed, whether it can work:
+| | Services | Programs |
+|---|---|---|
+| What they are | an AI reached over the network with an API key | a command on this computer |
+| Which | Anthropic, OpenAI, Google Gemini, any *OpenAI-compatible* address | Claude Code, Codex, Ollama, llm, your own script… |
+| Sign-in | the key, kept in the system keyring | the program's own |
+
+You can keep more than one and choose which to use from the assistant panel each time; the conversation goes on with the
+new one. The programs already installed are offered with one click ("Found on this computer"); at the first launch
+Yatagarasu configures the one it finds.
+
+The assistant opens from the toolbar of the message, or with `Ctrl+J`. Before any request it says whether it can work:
 
 | State | Meaning |
 |---|---|
-| Available | the program is there, and so is the isolation if it is on |
+| Available, Connected | the program is there, and so is the isolation if it is on; the service answered |
 | Not set up | no provider: the panel explains what is needed and opens the settings |
-| Incomplete | no command, or an allowed folder that does not exist |
-| Not available | the program or `bubblewrap` is not installed; "Check again" after installing it |
+| Incomplete | no command, key, address or model, or an allowed folder that does not exist |
+| Key not accepted | the service refused the API key |
+| Wrong address | what answers there is not an AI service |
+| Model not available | the service does not have that model, or your key cannot use it |
+| Limit reached | too many requests, or no credit |
+| Not available | the program or `bubblewrap` is not installed, or the service does not answer: "Check again" |
+
+### Services
+
+1. **Add provider** → choose the service.
+2. Paste the API key ("Get a key" opens the page where it is created). *OpenAI-compatible* also asks for the address, for
+   example `https://openrouter.ai/api/v1`, or `http://localhost:11434/v1` for Ollama and `http://localhost:1234/v1` for
+   LM Studio; a server on your computer usually needs no key.
+3. **Load models** and choose one, or write its name. Yatagarasu suggests no model: the list comes from the service.
+4. **Test**, then **Save**. The first time, a **system window** asks you to approve the address.
+
+| Service | Authentication | API |
+|---|---|---|
+| Anthropic | API key (`x-api-key`) | Messages |
+| OpenAI | API key (`Authorization: Bearer`) | Chat Completions, with `store: false` |
+| Google Gemini | API key (`x-goog-api-key`) | `streamGenerateContent` |
+| OpenAI-compatible | API key if the service asks for one | Chat Completions |
+
+A model that does not support that API cannot be used, and "Test" says so. **An Anthropic API key and the sign-in of
+Claude Code are different things**: a `CLAUDE_CODE_OAUTH_TOKEN` does not work as a key, and is refused with an
+explanation. To use a Claude Code subscription add the *Claude Code* program; it is one provider among the others.
+
+**Checks.** A typed key is not taken for a good one. When the assistant or its settings open, Yatagarasu asks the service
+for its list of models, which is free and contains no email; a good answer holds for 5 minutes. If the list is not enough
+(the model is not in it, or the last request failed) it sends a request of a few words. **Test** always sends one.
+
+**Keys.** They go to the system keyring; without one, to the configuration file, readable only by your user, and the
+settings say so. The interface can write a key but never read it back: requests start from the Rust side, which sends the
+key only to the address it was typed for. If the address changes, or the provider is removed, the key is forgotten.
+Addresses must be `https://`, except on this computer; redirects are not followed; error messages never contain the key.
+There are no environment variables to set, in development or in production.
+
+### Programs
 
 Whether you are signed in to a CLI is known only by asking it: press **Test**.
 
 Yatagarasu does not connect to MCP servers, on purpose. The text of an email is written by others, and a tool that
 reaches your files or accounts is what an instruction hidden in it would use.
 
-A provider is just a command line:
+A program is just a command line:
 
 - by default the prompt is written to **stdin** and the answer read from **stdout**;
 - `{prompt_file}` is replaced with the path of a private file (`0600`) that contains the prompt;
@@ -280,9 +325,26 @@ Colors, sizes and shadows are tokens in `src/app.css`, for both themes. Some thi
 | a key | `press(e)` (`src/lib/keys.ts`) tells whether it is for the app; it leaves out Super and Alt |
 | text on a color the user chose | `inkOn(color)`, and `app.markOf(id)` for an account |
 | whether the assistant can work | `app.aiUsable()`, and `<AiSetup />` to say why not |
+| a request to the AI | `streamAi()` (`src/lib/ai.ts`), the same for every provider; an error is an `AiError`, already in words |
 | the colors of an email | `src/lib/mailstyle.ts` |
 
 The method, the findings and what remains to be done are in the [design audit](ux-audit-yatagarasu.md).
+
+### Adding an AI service
+
+The assistant sends a prompt and receives text; it does not know who answers. Conversations are kept by the interface, as
+questions and answers, and never in the format of a provider.
+
+| File | What is in it |
+|---|---|
+| `src-tauri/src/ai.rs` | states and errors common to all, and the programs |
+| `src-tauri/src/ai/api.rs` | the services: network, streaming, errors in words, checks, models |
+| `src-tauri/src/ai/adapters.rs` | what sets each service apart: address, headers, request, answer |
+
+To add one, implement `Adapter` and add it to `ADAPTERS`: settings, onboarding checks, key storage and streaming follow. A
+service that does not stream works too, its answer arrives whole. If its errors have names of their own, `explain` in
+`api.rs` turns them into the common ones. A service that copies OpenAI needs no code: *OpenAI-compatible* is enough.
+`cargo test real_services -- --ignored` tries the real addresses with a wrong key.
 
 ### Interface tests
 

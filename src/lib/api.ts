@@ -40,11 +40,31 @@ export interface PublicAccount extends Account {
 export interface AiProvider {
   id: string;
   name: string;
+  /** "command", or the kind of an AiService */
+  kind: string;
+  /** address of the service, if the user chooses it */
+  endpoint: string;
+  model: string;
   command: string;
   /** isolation with bubblewrap */
   sandbox: boolean;
   /** extra folders accessible when isolated */
   allow: string[];
+  /** told by the backend: a key is stored (the key itself never comes here) */
+  hasKey?: boolean;
+  /** the key is in the configuration file because the keyring is missing */
+  keyFallback?: boolean;
+}
+
+/** An AI service reached with a key (src-tauri/src/ai/adapters.rs). */
+export interface AiService {
+  kind: string;
+  name: string;
+  note: string;
+  needsKey: boolean;
+  customAddress: boolean;
+  /** where the user creates a key */
+  keyPage: string | null;
 }
 
 export interface PresetInfo {
@@ -276,8 +296,9 @@ export const api = {
   savePreferences: (notifications: boolean) => invoke<void>("save_preferences", { notifications }),
   daemonStatus: () => invoke<DaemonStatus>("daemon_status"),
   daemonSetEnabled: (enabled: boolean) => invoke<DaemonStatus>("daemon_set_enabled", { enabled }),
-  saveAiSettings: (providers: AiProvider[], defaultProvider: string | null, aiStyle: string) =>
-    invoke<void>("save_ai_settings", { settings: { providers, defaultProvider, aiStyle } }),
+  /** `keys`: those typed now, by provider; "" forgets the stored one */
+  saveAiSettings: (providers: AiProvider[], defaultProvider: string | null, aiStyle: string, keys: Record<string, string>) =>
+    invoke<void>("save_ai_settings", { settings: { providers, defaultProvider, aiStyle, keys } }),
   listFolders: (account: string) => invoke<Folder[]>("list_folders", { account }),
   /** creates the Archive folder if the server has none; returns the folders */
   ensureArchive: (account: string) => invoke<Folder[]>("ensure_archive", { account }),
@@ -351,8 +372,12 @@ export const api = {
   aiRun: (id: string, providerId: string | null, prompt: string) =>
     invoke<void>("ai_run", { id, providerId, prompt }),
   aiPresets: () => invoke<PresetInfo[]>("ai_presets"),
-  /** whether each saved provider can work now, without running it */
+  aiServices: () => invoke<AiService[]>("ai_services"),
+  /** whether each saved provider can work now, without running it or using the network */
   aiStatus: () => invoke<ProviderStatus[]>("ai_status"),
+  /** asks a saved service whether address, key and model are right */
+  aiCheck: (providerId: string) => invoke<ProviderStatus>("ai_check", { providerId }),
+  aiModels: (providerId: string) => invoke<string[]>("ai_models", { providerId }),
   aiTest: (id: string, providerId: string) => invoke<void>("ai_test", { id, providerId }),
   aiInput: (id: string, text: string) => invoke<void>("ai_input", { id, text }),
   aiCancel: (id: string) => invoke<void>("ai_cancel", { id }),

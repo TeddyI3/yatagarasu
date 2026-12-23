@@ -339,7 +339,11 @@ describe("the interface", { concurrency: WINDOWS * 2, skip }, () => {
     await openAssistant(b);
     await press(b, "Summarize", ".panel");
     await appears(b, ".panel .card .error");
-    assert.match(await text(b, ".panel .card"), /not logged in[\s\S]*press “Test”/);
+    // in words, and the text of the program only on request
+    assert.match(await text(b, ".panel .card"), /stopped with an error[\s\S]*press “Test”/);
+    assert.doesNotMatch(await text(b, ".panel .card"), /not logged in/);
+    await b.click(".panel .card summary");
+    await b.until(() => /not logged in/.test(document.querySelector(".panel .card").innerText));
     await press(b, "Try again", ".panel .card");
     await b.until(() => window.__calls.filter(([name]) => name === "ai_run").length === 2);
     await appears(b, ".panel .card .actions");
@@ -382,6 +386,111 @@ describe("the interface", { concurrency: WINDOWS * 2, skip }, () => {
     await press(b, "Summarize", ".panel");
     await appears(b, ".panel .card .text");
     assert.equal(await text(b, ".panel .only"), "Ollama");
+  });
+  // ---------- services with a key (issue #13) ----------
+  for (const [state, load, problem, buttons] of [
+    ["whose key is missing", "ai=service&key=none", /API key is missing/, ["Open the AI settings"]],
+    ["whose key is refused", "ai=service&key=bad", /did not accept the API key/, ["Open the AI settings", "Check again"]],
+    ["that cannot be reached", "ai=service&net=0", /Cannot reach/, ["Check again", "Open the AI settings"]],
+  ]) {
+    ui(`a service ${state}: said before any request`, "light", async (b) => {
+      await b.load(load);
+      await read()(b);
+      await openAssistant(b);
+      assert.match(await text(b, ".panel .problem"), problem);
+      assert.deepEqual(await b.js(() => [...document.querySelectorAll(".panel .setup button")].map((e) => e.innerText.trim())), buttons);
+      assert.equal(await there(b, ".panel textarea"), false);
+      assert.deepEqual(await calls(b, "ai_run"), []);
+    });
+  }
+  ui("a service that works answers without any program, and one back online is found", "dark", async (b) => {
+    await b.load("ai=service&cli=none&net=0");
+    await read()(b);
+    await openAssistant(b);
+    await b.js(() => void (window.__mock.online = true));
+    await press(b, "Check again", ".panel");
+    await appears(b, ".panel .chip");
+    await press(b, "Summarize", ".panel");
+    await appears(b, ".panel .card .actions");
+    assert.match(await text(b, ".panel .card .text"), /lunch on Thursday/);
+    assert.equal((await calls(b, "ai_run"))[0].providerId, "openai");
+  });
+  ui("another provider goes on with the same conversation", "light", async (b) => {
+    await b.load("ai=service");
+    await read()(b);
+    await openAssistant(b);
+    const question = async (q, n) => {
+      await fill(b, ".panel textarea", q);
+      await press(b, "Send", ".panel");
+      await b.until((k) => document.querySelectorAll(".panel .card .actions").length === k, n);
+    };
+    await question("When is it?", 1);
+    await b.js(() => {
+      const s = document.querySelector(".panel select");
+      s.value = "claude";
+      s.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await question("And where?", 2);
+    const asked = await calls(b, "ai_run");
+    assert.deepEqual(asked.map((c) => c.providerId), ["openai", "claude"]);
+    assert.match(asked[1].prompt, /Question: When is it\?\nAnswer: Mara asks/);
+  });
+  ui("a service is added: key, model, test, and the key is not shown again", "dark", async (b) => {
+    await b.load("ai=none&cli=none");
+    await settings(b, "Assistant");
+    await press(b, "Add provider", "[role=dialog]");
+    await press(b, "OpenAI", ".menu");
+    // only the fields it needs
+    assert.deepEqual(await b.js(() => [...document.querySelectorAll(".provider :is(input, select)")].map((e) => e.getAttribute("aria-label"))), ["Use OpenAI by default", "Name", "API key", "Model"]);
+    assert.equal(await b.js(() => [...document.querySelectorAll(".provider button")].find((e) => e.innerText.trim() === "Test").disabled), true);
+    await fill(b, ".provider input[type=password]", "sk-typed");
+    await press(b, "Load models", ".provider");
+    await appears(b, ".provider select");
+    await b.js(() => {
+      const s = document.querySelector(".provider select");
+      s.value = "gpt-mock";
+      s.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    assert.equal(await b.js(() => document.querySelector(".provider input[type=password]").value), "");
+    await press(b, "Test", ".provider");
+    await b.until(() => /It works/.test(document.querySelector(".provider .test")?.innerText ?? ""));
+    await b.until(() => document.querySelector(".provider .state").innerText === "Connected");
+    const saves = (await calls(b, "save_ai_settings")).map((c) => c.settings);
+    assert.deepEqual(saves.map((s) => s.keys), [{ openai: "sk-typed" }, {}]);
+    assert.ok(!JSON.stringify(saves[0].providers).includes("sk-typed"));
+    assert.equal(saves[1].providers[0].model, "gpt-mock");
+    // nothing left to save
+    await b.keys(KEY.esc);
+    await goes(b, "[role=dialog]");
+  });
+  ui("a key can be replaced, forgotten, and does not follow the provider to another address", "light", async (b) => {
+    await b.load("ai=service&key=bad");
+    await settings(b, "Assistant");
+    await b.until(() => document.querySelector(".provider .state").innerText === "Key not accepted");
+    await fill(b, ".provider input[type=password]", "sk-better");
+    assert.equal(await text(b, ".provider .state"), "Not saved yet");
+    await press(b, "Test", ".provider");
+    await b.until(() => document.querySelector(".provider .state").innerText === "Connected");
+    await press(b, "Forget key", ".provider");
+    await press(b, "Save", "[role=dialog] footer");
+    await goes(b, "[role=dialog]");
+    assert.deepEqual((await calls(b, "save_ai_settings")).map((c) => c.settings.keys), [{ openai: "sk-better" }, { openai: "" }]);
+    assert.deepEqual(await b.js(() => window.__mock.keys), {});
+    // the other provider was not touched
+    assert.deepEqual(await b.js(() => window.__mock.config.providers.map((p) => p.id)), ["openai", "claude"]);
+  });
+  ui("a compatible service asks for its address, and needs no key", "dark", async (b) => {
+    await b.load("ai=none&cli=none");
+    await settings(b, "Assistant");
+    await press(b, "Add provider", "[role=dialog]");
+    await press(b, "OpenAI-compatible", ".menu");
+    await fill(b, ".provider input[aria-label=Address]", "http://localhost:11434/v1");
+    await fill(b, ".provider input[aria-label=Model]", "gone");
+    await press(b, "Test", ".provider");
+    await b.until(() => document.querySelector(".provider .state").innerText === "Model not available");
+    await fill(b, ".provider input[aria-label=Model]", "local");
+    await press(b, "Test", ".provider");
+    await b.until(() => document.querySelector(".provider .state").innerText === "Connected");
   });
   ui("the settings tell the state of each provider, and ask before losing changes", "dark", async (b) => {
     await b.load("ai=missing");

@@ -61,21 +61,48 @@ pub struct Account {
     pub fallback_password: Option<String>,
 }
 
+/// An AI provider: a command, or a service with a key. The key is not here,
+/// so that it cannot reach the interface with the rest: see `ai_key`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct AiProvider {
     pub id: String,
     pub name: String,
+    /// `command`, or the kind of an adapter (`ai/adapters.rs`). A text and not
+    /// an enum: with an unknown kind the rest of the file must still be read.
+    pub kind: String,
+    /// Address of the service, only if the user chooses it.
+    pub endpoint: String,
+    pub model: String,
     /// Command line, e.g. `claude -p --tools ""` or `ollama run llama3.2`.
     /// Placeholders: `{prompt_file}` (private file with the prompt) and `{prompt}`
     /// (argument); without placeholders the prompt is written to stdin.
     pub command: String,
     /// Run isolated with bubblewrap (Linux): no access to home, keyring, D-Bus.
-    #[serde(default = "yes")]
     pub sandbox: bool,
     /// Extra folders accessible when isolated.
-    #[serde(default)]
     pub allow: Vec<String>,
+}
+
+impl Default for AiProvider {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            kind: "command".into(),
+            endpoint: String::new(),
+            model: String::new(),
+            command: String::new(),
+            sandbox: true,
+            allow: vec![],
+        }
+    }
+}
+
+impl AiProvider {
+    pub fn is_command(&self) -> bool {
+        self.kind == "command"
+    }
 }
 
 fn yes() -> bool {
@@ -93,6 +120,9 @@ pub struct AppConfig {
     pub default_provider: Option<String>,
     /// Style instructions added to every request (tone, signature, language…)
     pub ai_style: String,
+    /// Keys of the AI services, by provider, only if the system keyring is not available.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub ai_keys: std::collections::BTreeMap<String, String>,
     /// System notifications for new mail (IMAP IDLE).
     #[serde(default = "yes")]
     pub notifications: bool,
@@ -106,6 +136,7 @@ impl Default for AppConfig {
             providers: vec![],
             default_provider: None,
             ai_style: String::new(),
+            ai_keys: Default::default(),
             notifications: true,
         }
     }
@@ -307,5 +338,75 @@ pub fn secret_for(account: &Account) -> Result<String, String> {
                 Err(_) => Err(tr!("Credentials not found in the keyring: {0}", e)),
             }
         }
+    }
+}
+
+// ---------- keys of the AI services ----------
+
+/// The system keyring; in tests, a map in memory: they must not touch the user's.
+mod vault {
+    #[cfg(not(test))]
+    mod store {
+        fn entry(user: &str) -> keyring::Result<keyring::Entry> {
+            keyring::Entry::new(super::super::KEYRING_SERVICE, user)
+        }
+        pub fn get(user: &str) -> Option<String> {
+            entry(user).and_then(|e| e.get_password()).ok()
+        }
+        pub fn set(user: &str, secret: &str) -> bool {
+            entry(user).and_then(|e| e.set_password(secret)).is_ok()
+        }
+        pub fn delete(user: &str) {
+            let _ = entry(user).and_then(|e| e.delete_credential());
+        }
+    }
+    #[cfg(test)]
+    mod store {
+        use std::{collections::HashMap, sync::Mutex};
+        static KEYS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+        pub fn get(user: &str) -> Option<String> {
+            KEYS.lock().unwrap().as_ref()?.get(user).cloned()
+        }
+        /// a user with "nokeyring" in the name stands for a missing keyring
+        pub fn set(user: &str, secret: &str) -> bool {
+            let works = !user.contains("nokeyring");
+            if works {
+                KEYS.lock().unwrap().get_or_insert_default().insert(user.into(), secret.into());
+            }
+            works
+        }
+        pub fn delete(user: &str) {
+            KEYS.lock().unwrap().get_or_insert_default().remove(user);
+        }
+    }
+    pub use store::*;
+}
+
+fn ai_keyring_user(provider_id: &str) -> String {
+    format!("ai:{provider_id}")
+}
+
+/// Key of an AI service, for the request only: never sent to the interface.
+pub fn ai_key(provider_id: &str) -> Option<String> {
+    load().ai_key(provider_id)
+}
+
+impl AppConfig {
+    pub fn ai_key(&self, provider_id: &str) -> Option<String> {
+        self.ai_keys.get(provider_id).cloned().or_else(|| vault::get(&ai_keyring_user(provider_id)))
+    }
+
+    /// Stores a key in the keyring or, without one, in the file (0600) at the next `save`.
+    pub fn set_ai_key(&mut self, provider_id: &str, key: &str) {
+        if vault::set(&ai_keyring_user(provider_id), key) {
+            self.ai_keys.remove(provider_id);
+        } else {
+            self.ai_keys.insert(provider_id.into(), key.into());
+        }
+    }
+
+    pub fn delete_ai_key(&mut self, provider_id: &str) {
+        vault::delete(&ai_keyring_user(provider_id));
+        self.ai_keys.remove(provider_id);
     }
 }

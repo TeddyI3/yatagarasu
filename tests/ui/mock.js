@@ -6,7 +6,8 @@
 //   accounts=0|1|2      how many accounts (2)          n=<rows>          messages in the inbox (45)
 //   folders=many        60 more folders                body=<kind>       body of the newest message
 //   slow=<ms>           time to load a message         failget=<uid>     a message that does not load
-//   ai=ok|none|empty|missing|error                     sandbox=0         no bubblewrap
+//   ai=ok|none|empty|missing|error|service             sandbox=0         no bubblewrap
+//   key=good|bad|none   key of the service (ai=service)   net=0          the service cannot be reached
 //   cli=none            no AI program installed        inline=slow       images that never arrive
 //   offline=<ids|all>   accounts whose server does not answer (after window.__mock.latency ms, 120)
 //   nocache=<ids|all>   accounts of which nothing is saved here       unsaved=<folder>   a folder never opened
@@ -100,11 +101,11 @@
   const keep = (acc, path, test) => void (boxes[`${acc}\0${path}`] = box(acc, path).filter(test));
 
   // ---------- AI ----------
-  const provider = (id, name, command) => ({ id, name, command, sandbox: true, allow: [] });
+  const provider = (id, name, command) => ({ id, name, kind: "command", endpoint: "", model: "", command, sandbox: true, allow: [], hasKey: false, keyFallback: false });
   const claude = provider("claude", "Claude Code", 'claude -p --tools "" --strict-mcp-config --disable-slash-commands --no-session-persistence');
   const ollama = provider("ollama", "Ollama", "ollama run llama3.2");
   const ai = q.get("ai") ?? "ok";
-  const providers = { none: [], empty: [provider("x", "My model", "")], missing: [provider("llm", "llm", "llm -m local")] }[ai] ?? [claude, ollama];
+  const providers = { none: [], empty: [provider("x", "My model", "")], missing: [provider("llm", "llm", "llm -m local")], service: [{ ...provider("openai", "OpenAI", ""), kind: "openai", model: "gpt-mock" }, claude] }[ai] ?? [claude, ollama];
   /** programs on the fake computer: window.__mock.installed.add("llm") installs one */
   const installed = new Set(ai === "missing" || q.get("cli") === "none" ? [] : ["claude", "ollama"]);
   const presets = [
@@ -114,24 +115,50 @@
     ["ollama", "Ollama", ollama.command, "Local model, text only", true],
     ["llm", "llm", "llm", "Any model, text only", true],
   ];
+  const services = [
+    ["anthropic", "Anthropic", "Claude models, with an API key", true, false, "https://platform.claude.com/settings/keys"],
+    ["openai", "OpenAI", "GPT models, with an API key", true, false, "https://platform.openai.com/api-keys"],
+    ["gemini", "Google Gemini", "Gemini models, with an API key", true, false, "https://aistudio.google.com/apikey"],
+    ["compatible", "OpenAI-compatible", "Any service or local server that speaks like OpenAI: OpenRouter, Mistral, LM Studio, Ollama…", false, true, null],
+  ].map(([kind, name, note, needsKey, customAddress, keyPage]) => ({ kind, name, note, needsKey, customAddress, keyPage }));
+  /** the keyring: window.__mock.keys.openai = "good" */
+  const keys = ai === "service" && q.get("key") !== "none" ? { openai: q.get("key") ?? "good" } : {};
   const config = {
-    accounts, providers, defaultProvider: providers[0]?.id ?? null, aiStyle: "", notifications: true,
+    accounts, providers: providers.map((p) => ({ ...p, hasKey: !!keys[p.id] })), defaultProvider: providers[0]?.id ?? null, aiStyle: "", notifications: true,
     sandboxAvailable: q.get("sandbox") !== "0", platform: "linux", oauthClients: { google: false, microsoft: false },
   };
   /** same answers as `status` in src-tauri/src/ai.rs */
   const statusOf = (p) => {
     const program = p.command.trim().split(/\s+/)[0];
-    const as = (state, problem = null) => ({ id: p.id, state, problem });
+    const as = (state, problem = null) => ({ id: p.id, state, reason: null, problem });
+    if (p.kind !== "command") {
+      if (p.kind === "compatible" && !p.endpoint) return as("incomplete", "The address of the service is missing");
+      if (p.kind !== "compatible" && !keys[p.id]) return as("incomplete", "The API key is missing");
+      return p.model ? as("checking") : as("incomplete", "No model chosen");
+    }
     if (!program) return as("incomplete", "Empty command");
     if (p.sandbox && !config.sandboxAvailable) return as("unavailable", "Isolation requested but bubblewrap is not available: install the “bubblewrap” package or turn off isolation for this provider in the settings");
     if (!installed.has(program)) return as("unavailable", `Program “${program}” not found`);
     return as("available");
   };
-  const answer = async (id, text) => {
+  /** same as `check` in src-tauri/src/ai/api.rs */
+  const checkOf = async (p) => {
+    const now = statusOf(p);
+    if (now.state !== "checking") return now;
+    await wait(80);
+    const bad = (reason, problem) => ({ id: p.id, state: "unavailable", reason, problem });
+    if (!window.__mock.online) return bad("unreachable", "Cannot reach the service: check the connection, and that the service is running");
+    if (keys[p.id] === "bad") return bad("auth", `${p.name} did not accept the API key: check it in the settings, or create a new one`);
+    if (p.model === "gone") return bad("model", `The model “gone” is not available on ${p.name}: choose another one in the settings`);
+    return { ...now, state: "available" };
+  };
+  const answer = async (id, text, p) => {
     if (ai === "error") {
       await wait(60);
-      return window.__emit("ai://done", { id, ok: false, error: "The command exited with code 1:\nError: not logged in. Please run login first." });
+      return window.__emit("ai://done", { id, ok: false, error: "Claude Code stopped with an error (code 1)", detail: "Error: not logged in. Please run login first." });
     }
+    const found = p && p.kind !== "command" ? await checkOf(p) : null;
+    if (found?.problem) return window.__emit("ai://done", { id, ok: false, error: found.problem, detail: null });
     for (const word of text.split(/(?<= )/)) {
       await wait(10);
       window.__emit("ai://chunk", { id, text: word, err: false });
@@ -231,12 +258,29 @@
     calendar_delete: async ({ href }) => void (events = events.filter((e) => e.href !== href)),
     ai_presets: async () => presets.map(([id, name, cmd, note, textOnly]) => ({ id, name, command: cmd, note, textOnly, installed: installed.has(cmd.split(" ")[0]) })),
     ai_status: async () => config.providers.map(statusOf),
-    ai_run: async ({ id }) => {
-      if (!config.providers.length) throw "No AI provider configured";
-      await answer(id, "Mara asks if you are free for lunch on Thursday, near the station.");
+    ai_services: async () => structuredClone(services),
+    ai_check: async ({ providerId }) => checkOf(config.providers.find((p) => p.id === providerId)),
+    ai_models: async ({ providerId }) => {
+      const p = config.providers.find((x) => x.id === providerId);
+      const found = await checkOf({ ...p, model: "any" });
+      if (found.problem) throw found.problem;
+      return ["gpt-mock", "gpt-mock-mini"];
     },
-    ai_test: async ({ id }) => answer(id, "OK"),
-    save_ai_settings: async ({ settings }) => void Object.assign(config, settings),
+    ai_run: async ({ id, providerId }) => {
+      if (!config.providers.length) throw "No AI provider configured";
+      const p = config.providers.find((x) => x.id === (providerId ?? config.defaultProvider)) ?? config.providers[0];
+      await answer(id, "Mara asks if you are free for lunch on Thursday, near the station.", p);
+    },
+    ai_test: async ({ id, providerId }) => answer(id, "OK", config.providers.find((p) => p.id === providerId)),
+    save_ai_settings: async ({ settings: { keys: typed, ...settings } }) => {
+      for (const old of config.providers) {
+        const now = settings.providers.find((p) => p.id === old.id);
+        if (!now || now.kind !== old.kind || now.endpoint !== old.endpoint) delete keys[old.id];
+      }
+      for (const [id, key] of Object.entries(typed)) if (key) keys[id] = key; else delete keys[id];
+      Object.assign(config, settings);
+      config.providers = settings.providers.map((p) => ({ ...p, hasKey: !!keys[p.id] }));
+    },
     save_preferences: async ({ notifications }) => void (config.notifications = notifications),
     save_draft: async () => (await wait(Number(q.get("slowsend") ?? 0)), { folder: "Drafts", uid: 77 }),
     send_message: async () => (await wait(Number(q.get("slowsend") ?? 0)), null),
@@ -287,7 +331,7 @@
   window.alert = (text) => void window.__TAURI_INTERNALS__.invoke("plugin:dialog|message", { message: String(text) });
   window.confirm = async (text) => "Ok" === (await window.__TAURI_INTERNALS__.invoke("plugin:dialog|message", { message: String(text), buttons: "OkCancel" }));
 
-  window.__mock = { zoom: 1, accounts, box, boxes, config, events: () => events, folders, installed, offline: q.get("offline") ?? "", latency: Number(q.get("latency") ?? 0) };
+  window.__mock = { zoom: 1, accounts, box, boxes, config, events: () => events, folders, installed, keys, services, online: q.get("net") !== "0", offline: q.get("offline") ?? "", latency: Number(q.get("latency") ?? 0) };
   window.__errors = [];
   addEventListener("error", (e) => window.__errors.push(e.message));
   addEventListener("unhandledrejection", (e) => window.__errors.push("rejection: " + String(e.reason)));

@@ -3,7 +3,7 @@
   import { onDestroy, onMount, tick } from "svelte";
   import { api, errorText, type Outgoing } from "#lib/api.js";
   import { fileSize } from "#lib/format.js";
-  import { prompts, rewriteModes, splitSubject, streamAi, type AiStream } from "#lib/ai.js";
+  import { prompts, rewriteModes, splitSubject, streamAi, wasCancelled, type AiStream } from "#lib/ai.js";
   import { confirmNoSecrets, findSecrets } from "#lib/secrets.js";
   import { press } from "#lib/keys.js";
   import { inFront, modal } from "#lib/dialog.js";
@@ -223,7 +223,7 @@
       cancelAnimationFrame(frame);
       frame = 0;
       if (backup !== null) d.body = backup;
-      if (e !== t("Cancelled")) app.notify(errorText(e), "error");
+      if (!wasCancelled(e)) app.notify(errorText(e), "error");
     } finally {
       aiMode = "idle";
       current = null;

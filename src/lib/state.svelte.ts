@@ -20,7 +20,7 @@ import { inkOn } from "./ink";
 import { getMotion } from "./motion";
 import { parseSidebar, toggleFolded, toggleMini, withScope, SIDEBAR_KEY, type SidebarPrefs } from "./sidebar";
 import { nextZoom, parseZoom } from "./zoom";
-import { aiReport, type ProviderStatus } from "./aistate";
+import { aiReport, mergeStatus, type ProviderStatus } from "./aistate";
 
 export interface PendingLink {
   url: string;
@@ -575,10 +575,20 @@ class AppState {
     if (this.aiStatus) this.checkAi();
   }
 
-  /** Looks again at what the AI providers can do (no program is run). */
+  private aiTurn = 0;
+  /** Looks again at what the AI providers can do: no program is run, a service is asked. */
   async checkAi() {
+    const turn = ++this.aiTurn;
     try {
-      this.aiStatus = await api.aiStatus();
+      const now = await api.aiStatus();
+      if (turn !== this.aiTurn) return;
+      this.aiStatus = mergeStatus(this.aiStatus, now);
+      await Promise.all(
+        now.filter((s) => s.state === "checking").map(async ({ id }) => {
+          const answer = await api.aiCheck(id);
+          if (turn === this.aiTurn) this.aiStatus = this.aiStatus!.map((s) => (s.id === id ? answer : s));
+        }),
+      );
     } catch (e) {
       this.logError(errorText(e));
     }
@@ -589,7 +599,7 @@ class AppState {
   }
   /** Whether AI requests can start now; asks the backend the first time. */
   async aiUsable(): Promise<boolean> {
-    if (!this.aiStatus) await this.checkAi();
+    if (!this.aiStatus || this.aiReport().state === "checking") await this.checkAi();
     const { state } = this.aiReport();
     return state === "available" || state === "checking";
   }
