@@ -10,6 +10,7 @@ mod desktop;
 mod export;
 mod idle;
 mod mail;
+mod notify;
 mod oauth;
 mod sandbox;
 #[cfg(target_os = "linux")]

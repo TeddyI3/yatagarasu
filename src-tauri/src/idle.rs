@@ -4,7 +4,7 @@
 //! background daemon over D-Bus) and, for new unread messages, shows a system
 //! notification.
 
-use crate::{config, desktop, i18n, mail};
+use crate::{config, i18n, mail, notify};
 use imap::types::UnsolicitedResponse;
 use mail_parser::MessageParser;
 use std::{
@@ -27,10 +27,6 @@ const MAX_BACKOFF: Duration = Duration::from_secs(300);
 pub trait Sink: Send + Sync + 'static {
     fn changed(&self, account: &str);
     fn health(&self, account: &str, ok: bool);
-    /// Called with the system notification ID returned by `desktop::notify`,
-    /// so click actions (`ActionInvoked`) can be matched back to Yatagarasu,
-    /// and with what the click opens (see `target` in src/lib/tray.ts).
-    fn notified(&self, _id: u32, _target: String) {}
 }
 
 /// Stop and wake signal with an interruptible wait: whoever is sleeping
@@ -233,7 +229,7 @@ fn run(
         let email = account.email.clone();
         let on_new = |s: &mut mail::Session, uids: &[u32]| {
             if config::load().notifications {
-                notify_new(s, &account_id, &email, uids, sink.as_ref());
+                notify_new(s, &account_id, &email, uids);
             }
         };
         match watch_once(
@@ -267,10 +263,8 @@ fn run(
                 if mail::sign_in_refused(&e) {
                     refusals.set(refusals.get() + 1);
                     // once, until a sign-in works again
-                    if refusals.get() == 2 && config::load().alerts
-                        && let Some(id) = desktop::notify(&tr!("Sign-in refused"), &tr!("{0}: check the password or sign in again in the settings.", email))
-                    {
-                        sink.notified(id, "settings".into());
+                    if refusals.get() == 2 && config::load().alerts {
+                        notify::send(&tr!("Sign-in refused"), &tr!("{0}: check the password or sign in again in the settings.", email), "settings");
                     }
                 }
                 if stop.sleep(backoff, epoch) {
@@ -389,11 +383,9 @@ fn watch_once(
     }
 }
 
-fn notify_new(s: &mut mail::Session, id: &str, account: &str, uids: &[u32], sink: &dyn Sink) {
+fn notify_new(s: &mut mail::Session, id: &str, account: &str, uids: &[u32]) {
     if uids.len() > 3 {
-        if let Some(n) = desktop::notify(&tr!("{0} new messages", uids.len()), account) {
-            sink.notified(n, "inbox".into());
-        }
+        notify::send(&tr!("{0} new messages", uids.len()), account, "inbox");
         return;
     }
     let set = uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
@@ -407,9 +399,8 @@ fn notify_new(s: &mut mail::Session, id: &str, account: &str, uids: &[u32], sink
             .map(|a| a.name().map(str::to_string).unwrap_or_else(|| a.address().unwrap_or("").to_string()))
             .unwrap_or_default();
         let subject: String = msg.subject().map(str::to_string).unwrap_or_else(|| tr!("(no subject)")).chars().take(140).collect();
-        if let Some(n) = desktop::notify(if from.is_empty() { i18n::t("New message") } else { &from }, &subject) {
-            sink.notified(n, f.uid.map_or_else(|| "inbox".into(), |uid| format!("mail:{id}:{uid}")));
-        }
+        let target = f.uid.map_or_else(|| "inbox".into(), |uid| format!("mail:{id}:{uid}"));
+        notify::send(if from.is_empty() { i18n::t("New message") } else { &from }, &subject, &target);
     }
 }
 

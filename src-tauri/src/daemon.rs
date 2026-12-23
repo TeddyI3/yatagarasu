@@ -64,17 +64,11 @@ struct HealthPayload {
 /// Sink used when the GUI runs its own local IDLE watchers (no daemon active).
 pub struct TauriSink {
     app: AppHandle,
-    #[cfg(target_os = "linux")]
-    notified: linux::Notified,
 }
 
 impl TauriSink {
     pub fn new(app: AppHandle) -> Self {
-        Self {
-            app,
-            #[cfg(target_os = "linux")]
-            notified: linux::local_notified(),
-        }
+        Self { app }
     }
 }
 
@@ -85,13 +79,6 @@ impl Sink for TauriSink {
 
     fn health(&self, account: &str, ok: bool) {
         let _ = self.app.emit("mail://idle", HealthPayload { account: account.to_string(), ok });
-    }
-
-    fn notified(&self, id: u32, target: String) {
-        #[cfg(target_os = "linux")]
-        linux::remember_notification(&self.notified, id, target);
-        #[cfg(not(target_os = "linux"))]
-        let _ = (id, target);
     }
 }
 
@@ -226,7 +213,7 @@ pub fn diagnostic_line() -> String {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{ChangedPayload, DaemonStatus, HealthPayload, tauri_sink};
-    use crate::{config, desktop, idle, oauth, tray};
+    use crate::{config, desktop, idle, notify, oauth, tray};
     use dbus::{
         blocking::{
             stdintf::org_freedesktop_dbus::RequestNameReply,
@@ -237,7 +224,6 @@ mod linux {
         Message,
     };
     use std::{
-        collections::VecDeque,
         ffi::{c_int, c_short, c_ulong, c_void},
         fs,
         io::{Read, Write},
@@ -250,7 +236,7 @@ mod linux {
         process::{Command, Stdio},
         sync::{
             atomic::{AtomicBool, AtomicI32, Ordering},
-            mpsc, Arc, Mutex, OnceLock,
+            mpsc, Arc, Mutex,
         },
         time::{Duration, Instant},
     };
@@ -267,7 +253,6 @@ mod linux {
     pub const SERVICE_NAME: &str = "yatagarasu-mail.service";
     pub const AUTOSTART_NAME: &str = "yatagarasu-daemon.desktop";
 
-    const MAX_TRACKED_NOTIFICATIONS: usize = 64;
     const DBUS_CALL_TIMEOUT: Duration = Duration::from_secs(3);
 
     // POSIX signal numbers (identical across Linux architectures)
@@ -308,77 +293,11 @@ mod linux {
         }
     }
 
-    /// Notifications on screen, and what a click on each opens.
-    pub type Notified = Arc<Mutex<VecDeque<(u32, String)>>>;
-
-    pub fn local_notified() -> Notified {
-        static IDS: OnceLock<Notified> = OnceLock::new();
-        IDS.get_or_init(Default::default).clone()
-    }
-
-    /// Keeps what a click on a notification opens. Also after it is closed: a desktop with a
-    /// history (Noctalia, KDE) closes it when its time is over, and lets it be clicked later.
-    pub fn remember_notification(ids: &Mutex<VecDeque<(u32, String)>>, id: u32, target: String) {
-        let mut q = ids.lock().unwrap_or_else(|p| p.into_inner());
-        q.retain(|(x, _)| *x != id);
-        if q.len() >= MAX_TRACKED_NOTIFICATIONS {
-            q.pop_front();
-        }
-        q.push_back((id, target));
-    }
-
-    fn target_of(ids: &Mutex<VecDeque<(u32, String)>>, id: u32) -> Option<String> {
-        ids.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|(x, _)| *x == id).map(|(_, target)| target.clone())
-    }
-
-    /// Calls `open` with the target of one of our notifications when it is clicked, and with the
-    /// token that lets a window come to the front on Wayland, which arrives just before.
-    fn on_notification_click(conn: &Connection, ids: Notified, open: impl Fn(String, String) + Send + 'static) {
-        // NameOwnerChanged has other readers on this connection: each gets it, not only the first
-        conn.set_signal_match_mode(true);
-        const NAME: &str = "org.freedesktop.Notifications";
-        let token: Arc<Mutex<(u32, String)>> = Arc::default();
-        {
-            let token = token.clone();
-            let rule = MatchRule::new_signal(NAME, "ActivationToken").with_sender(NAME);
-            let _ = conn.add_match(rule, move |given: (u32, String), _: &Connection, _: &Message| {
-                *token.lock().unwrap_or_else(|p| p.into_inner()) = given;
-                true
-            });
-        }
-        {
-            let ids = ids.clone();
-            let rule = MatchRule::new_signal(NAME, "ActionInvoked").with_sender(NAME);
-            let _ = conn.add_match(rule, move |(id, action): (u32, String), _: &Connection, _: &Message| {
-                if action == "default" && let Some(target) = target_of(&ids, id) {
-                    let (of, token) = std::mem::take(&mut *token.lock().unwrap_or_else(|p| p.into_inner()));
-                    open(target, if of == id { token } else { String::new() });
-                }
-                true
-            });
-        }
-        // a server that starts again counts from 1: those numbers are not ours any more
-        // (add_match has no arg0: without it, every program that comes and goes would wake us)
-        let rule = format!("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{NAME}'");
-        if conn.add_match_no_cb(&rule).is_ok() {
-            conn.start_receive(
-                MatchRule::new_signal("org.freedesktop.DBus", "NameOwnerChanged").with_sender("org.freedesktop.DBus"),
-                Box::new(move |msg: Message, _: &Connection| {
-                    if msg.read1::<&str>() == Ok(NAME) {
-                        ids.lock().unwrap_or_else(|p| p.into_inner()).clear();
-                    }
-                    true
-                }),
-            );
-        }
-    }
-
     // ---------- Daemon process (`yatagarasu --daemon`) ----------
 
     enum DaemonEvent {
         Changed(String),
         Health(String, bool),
-        Notified(u32, String),
         /// the computer woke up
         Resume,
         /// chosen in the tray, or asked on D-Bus
@@ -501,9 +420,7 @@ mod linux {
             } else {
                 return; // the new messages have their own notifications
             };
-            if let Some(id) = desktop::notify(&title, &failed.join(", ")) {
-                self.sink.notified(id, target.into());
-            }
+            notify::send(&title, &failed.join(", "), target);
         }
 
         /// How long the main loop may sleep, in milliseconds; -1: until something happens.
@@ -538,10 +455,6 @@ mod linux {
         fn health(&self, account: &str, ok: bool) {
             self.events.push(DaemonEvent::Health(account.to_string(), ok));
         }
-
-        fn notified(&self, id: u32, target: String) {
-            self.events.push(DaemonEvent::Notified(id, target));
-        }
     }
 
     pub fn run_daemon() -> Result<(), String> {
@@ -573,7 +486,6 @@ mod linux {
         let events = Arc::new(WakeSender { tx: ev_tx, wake: Mutex::new(wake_wr) });
         let sink: Arc<dyn idle::Sink> = Arc::new(DaemonSink { events: events.clone() });
         let service = Arc::new(Mutex::new(Service { watchers: Arc::default(), sink, paused: false, check: None }));
-        let notified_ids: Notified = Arc::default();
         let quit = Arc::new(AtomicBool::new(false));
 
         // D-Bus methods exposed on /com/yatagarasu/Daemon
@@ -629,9 +541,7 @@ mod linux {
         }
 
         // Clickable notifications
-        on_notification_click(&conn, notified_ids.clone(), |target, token| {
-            std::thread::spawn(move || open_window(&target, &token));
-        });
+        notify::on_click(|target, token| open_window(&target, &token));
 
         // Wake from suspend (`org.freedesktop.login1.Manager.PrepareForSleep`)
         let sleep_stop = spawn_sleep_watcher(events.clone());
@@ -721,7 +631,6 @@ mod linux {
                                 .append2(account, ok);
                             let _ = conn.send(msg);
                         }
-                        DaemonEvent::Notified(id, target) => remember_notification(&notified_ids, id, target),
                         DaemonEvent::Resume => lock(&service).watchers.reconnect_all(),
                         DaemonEvent::Tick => {}
                         DaemonEvent::Do(action, token) => match action {
@@ -857,7 +766,7 @@ mod linux {
             return;
         }
         if let Err(e) = desktop::launch_app(target, token) {
-            desktop::notify("Yatagarasu", &e);
+            notify::send("Yatagarasu", &e, "");
             return;
         }
         let Ok(c) = Connection::new_session() else { return };
@@ -970,7 +879,7 @@ mod linux {
                 // Clickable notifications sent directly by the GUI when the daemon is off.
                 {
                     let app = app.clone();
-                    on_notification_click(&conn, local_notified(), move |target, token| show(&app, &target, token));
+                    notify::on_click(move |target, token| show(&app, &target, token));
                 }
 
                 // Watch daemon appearing/disappearing on D-Bus (broker filters by arg0).
@@ -1037,13 +946,12 @@ mod linux {
 
     /// systemd starts a daemon that crashed again after 5 seconds: only one that does not come back is news.
     fn tell_if_it_stays_down() {
-        if !wait_until_running(true, Duration::from_secs(9)) && status().enabled && config::load().alerts
-            && let Some(id) = desktop::notify(
+        if !wait_until_running(true, Duration::from_secs(9)) && status().enabled && config::load().alerts {
+            notify::send(
                 &tr!("The background mail daemon stopped unexpectedly"),
                 &tr!("New mail is announced only while this window is open. You can start it again in the settings."),
-            )
-        {
-            remember_notification(&local_notified(), id, "settings".into());
+                "settings",
+            );
         }
     }
 
@@ -1459,19 +1367,6 @@ mod linux {
         fn control_chars_in_exe_path_are_rejected() {
             assert!(quote_systemd(Path::new("/usr/bin/yata\nExecStart=/bin/evil")).is_err());
             assert!(quote_desktop(Path::new("/usr/bin/yata\r\nExec=/bin/evil")).is_err());
-        }
-
-        #[test]
-        fn tracked_notification_ids_are_bounded_and_deduplicated() {
-            let ids = Mutex::new(VecDeque::new());
-            for i in 1..=(MAX_TRACKED_NOTIFICATIONS as u32 + 10) {
-                remember_notification(&ids, i, format!("mail:a:{i}"));
-            }
-            remember_notification(&ids, 70, "again".into());
-            assert_eq!(ids.lock().unwrap().len(), MAX_TRACKED_NOTIFICATIONS);
-            assert_eq!(target_of(&ids, 1), None); // evicted
-            assert_eq!(target_of(&ids, 70).as_deref(), Some("again"));
-            assert_eq!(target_of(&ids, 70).as_deref(), Some("again")); // a history can be clicked twice
         }
     }
 }
