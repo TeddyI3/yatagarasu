@@ -75,10 +75,10 @@ pub fn watch() {
 
 /// Also at a normal exit: closing the app at once is not a failure.
 pub fn survived() {
-    if ON_TRIAL.swap(false, Ordering::Relaxed) {
-        if let Some(file) = mark() {
-            let _ = std::fs::remove_file(file);
-        }
+    if ON_TRIAL.swap(false, Ordering::Relaxed)
+        && let Some(file) = mark()
+    {
+        let _ = std::fs::remove_file(file);
     }
 }
 

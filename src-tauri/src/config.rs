@@ -349,6 +349,8 @@ pub fn secret_for(account: &Account) -> Result<String, String> {
 
 /// The system keyring; in tests, a map in memory: they must not touch the user's.
 mod vault {
+    pub use store::*;
+
     #[cfg(not(test))]
     mod store {
         fn entry(user: &str) -> keyring::Result<keyring::Entry> {
@@ -383,7 +385,6 @@ mod vault {
             KEYS.lock().unwrap().get_or_insert_default().remove(user);
         }
     }
-    pub use store::*;
 }
 
 fn ai_keyring_user(provider_id: &str) -> String {

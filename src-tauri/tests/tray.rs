@@ -30,6 +30,9 @@ const MENU: &str = "com.canonical.dbusmenu";
 /// What the desktop saw: a method called on it and its text arguments.
 type Seen = (String, Vec<String>);
 
+/// Something for the desktop to do on its connection.
+type Order = Box<dyn FnOnce(&Connection) + Send>;
+
 struct Desk {
     dir: PathBuf,
     address: String,
@@ -37,7 +40,7 @@ struct Desk {
     daemon: Option<Child>,
     seen: mpsc::Receiver<Seen>,
     /// things for the desktop's own connection to do
-    tell: mpsc::Sender<Box<dyn FnOnce(&Connection) + Send>>,
+    tell: mpsc::Sender<Order>,
     client: Connection,
     /// the connection that sent the last notification
     notifier: Arc<Mutex<String>>,
@@ -77,7 +80,7 @@ impl Desk {
         BufReader::new(bus.stdout.take().unwrap()).read_line(&mut address).unwrap();
         let address = address.trim().to_string();
         let (tx, seen) = mpsc::channel::<Seen>();
-        let (tell, orders) = mpsc::channel::<Box<dyn FnOnce(&Connection) + Send>>();
+        let (tell, orders) = mpsc::channel::<Order>();
         let desktop = connect(&address);
         let notifier = Arc::new(Mutex::new(String::new()));
         let sender = notifier.clone();

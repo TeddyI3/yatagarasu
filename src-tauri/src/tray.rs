@@ -207,7 +207,7 @@ fn draw(size: usize, rgba: &[u8], state: State) -> Pixmap {
     // the mark: a disc in the lower right corner, a quarter of the icon in radius
     let r = size as f32 * 0.26;
     let center = size as f32 - r;
-    for (i, px) in rgba.chunks_exact(4).enumerate() {
+    for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
         let (x, y) = ((i % size) as f32 + 0.5 - center, (i / size) as f32 + 0.5 - center);
         let (mut c, mut a) = ([px[0], px[1], px[2]], px[3]);
         if state != State::Running {
