@@ -65,8 +65,8 @@ content.
 - Presets for Gmail, Outlook, iCloud, Fastmail
 - Passwords and refresh tokens in the system keyring (Secret Service / KWallet / Keychain); without one, in the
   configuration file with 600 permissions
-- **Real-time mail** with IMAP IDLE and **system notifications** (sender and subject, clickable to open or focus
-  Yatagarasu); optional **always-on background daemon** (`yatagarasu --daemon`, enabled from *Settings → General* as a
+- **Real-time mail** with IMAP IDLE and **system notifications** (sender and subject; a click opens that
+  message); optional **always-on background daemon** (`yatagarasu --daemon`, enabled from *Settings → General* as a
   `systemd --user` service with XDG autostart fallback) that watches incoming mail without keeping GTK/WebKit in memory
   and coordinates with the open window over D-Bus so connections and notifications are never duplicated
 - **Local cache** (SQLite) like Apple Mail: folders, lists and messages already seen open immediately, offline too;
@@ -120,6 +120,31 @@ content.
 - **Usable without the mouse**, with contrast and names for screen readers checked against WCAG 2.2 AA; what is still
   missing is in the [design audit](ux-audit-yatagarasu.md)
 
+## The icon in the system tray (Linux)
+
+With the background daemon on (*Settings → General*), its icon is in the system tray, also with the window closed. A
+click opens the window; a right click opens the menu:
+
+| Choice | What it does |
+|---|---|
+| Open Yatagarasu · New message · Inbox · Drafts · Calendar · Settings | Opens the window there, or uses the one already open. A message you are writing is never replaced |
+| Check for new mail | Connects to every account again, and says also when there is nothing new |
+| Pause / Resume background mail | Closes the connections: no announcements until you resume, or until the daemon starts again |
+| Restart background mail | Starts again with the settings on disk |
+| Quit and stop background mail | Closes the window too, asking first if you are writing. The daemon comes back when you open the app or log in |
+
+Closing the window, or `Ctrl+Q`, leaves the daemon and its icon running. The icon tells
+the state: normal, faded while it connects, grey with a pause mark, or with a red mark when an account is not connected
+(the tooltip and the menu say which). *Settings → General* shows the same, from the same source.
+
+The icon uses the StatusNotifierItem protocol, on X11 and Wayland alike: KDE Plasma, Waybar, Noctalia and other shells
+for Hyprland and Sway show it. **GNOME** shows no such icons by itself: install the extension
+[AppIndicator and KStatusNotifierItem Support](https://extensions.gnome.org/extension/615/appindicator-support/).
+Without a tray the daemon works the same, and the icon appears as soon as a tray starts.
+
+Besides new mail, you are notified when a provider refuses the sign-in and when the daemon stops unexpectedly while the
+window is open ("Notifications for problems", which can be turned off).
+
 ## Shortcuts
 
 | Key | Action |
@@ -130,6 +155,8 @@ content.
 | `Ctrl+J` | Open/close the assistant |
 | `Ctrl+F` | Search |
 | `Ctrl+,` | Settings |
+| `F5` | Check for new mail (reload the events in the calendar) |
+| `Ctrl+Q` | Close the window; the background daemon, if it is on, goes on |
 | `Ctrl+1` / `Ctrl+2` | Mail / Calendar |
 | `Ctrl+K` | Command palette: every action, folder and person, filtered as you type |
 | `V` | Move the open message to a folder (in the palette) |

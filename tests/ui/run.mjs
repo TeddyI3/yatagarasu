@@ -1224,6 +1224,77 @@ describe("the interface", { concurrency: WINDOWS * 2, skip }, () => {
       assert.deepEqual(await b.js(() => [...document.querySelectorAll(".cell")].filter((c) => c.scrollHeight > c.clientHeight + 1).map((c) => c.innerText)), [], `${height} px`);
     }
   });
+
+  // ---------- asked from outside: the tray and the notifications ----------
+  const shown = (b, target) => b.js((t) => window.__emit("app://show", t), target);
+  ui("the tray opens the window where it says", "dark", async (b) => {
+    await b.load("accounts=2&show=calendar");
+    await b.until(() => document.querySelectorAll(".block").length > 2);
+    await shown(b, "inbox");
+    await b.until(() => document.querySelectorAll(".block").length === 0 && document.querySelector("[role=option]")?.checkVisibility());
+    await shown(b, "settings");
+    await appears(b, "[role=dialog]");
+    await b.keys(KEY.esc);
+    await goes(b, "[role=dialog]");
+    await shown(b, "compose");
+    await appears(b, "[role=dialog] .frow");
+  });
+  ui("a message being written stays when the tray asks for something else", "light", async (b) => {
+    await b.load("accounts=1");
+    await compose(b, "mara@example.test");
+    for (const t of ["settings", "calendar", "compose", "nonsense:1"]) await shown(b, t);
+    await b.settle();
+    assert.equal(await b.js(() => document.querySelectorAll("[role=dialog]").length), 1);
+    // quitting from the tray asks first, and stops the daemon only on a yes
+    await b.js(() => window.__emit("app://quit", null));
+    await b.until(() => document.body.innerText.includes("Quit Yatagarasu?"));
+    assert.deepEqual(await calls(b, "quit"), []);
+    await press(b, "Quit");
+    await b.until(() => window.__calls.some(([n]) => n === "quit"));
+    assert.deepEqual(await calls(b, "quit"), [{ daemon: true }]);
+  });
+  ui("a clicked notification opens its message at once, also when the servers do not answer", "dark", async (b) => {
+    for (const [accounts, more] of [[1, ""], [2, ""], [2, "&nocache=acc1"]]) {
+      await b.load(`accounts=${accounts}&show=mail:acc1:998&latency=60000${more}`);
+      await b.until(() => {
+        const wanted = window.__mock.box("acc1", "INBOX").find((m) => m.uid === 998).subject;
+        return document.querySelector(".reader h1.subject")?.innerText === wanted;
+      });
+      assert.deepEqual((await calls(b, "get_message")).map((a) => [a.account, a.uid]), [["acc1", 998]]);
+    }
+  });
+  ui("a message clicked while a window is open waits for it, and then opens", "light", async (b) => {
+    await b.load("accounts=2");
+    const got = () => b.js(() => window.__calls.some(([n, a]) => n === "get_message" && a.uid === 997));
+    await settings(b, "General");
+    await shown(b, "mail:acc2:997");
+    await b.settle();
+    assert.equal(await got(), false);
+    await b.keys(KEY.esc);
+    await b.until(() => window.__calls.some(([n, a]) => n === "get_message" && a.uid === 997 && a.account === "acc2"));
+  });
+  ui("Ctrl+Q closes the window and leaves the background mail; F5 checks", "dark", async (b) => {
+    await b.load("accounts=1");
+    const before = await b.js(() => window.__calls.length);
+    await b.keys(KEY.f5);
+    await b.until((n) => window.__calls.length > n, before);
+    await ctrl(b, "q");
+    await b.until(() => window.__calls.some(([n]) => n === "quit"));
+    assert.deepEqual(await calls(b, "quit"), [{ daemon: false }]);
+  });
+  ui("the settings say what the daemon is doing", "light", async (b) => {
+    const says = (words) => b.until((w) => document.querySelector("[role=dialog]")?.innerText.includes(w), words);
+    await b.load("accounts=1&daemon=paused");
+    await settings(b, "General");
+    await says("Paused");
+    await press(b, "Resume");
+    await says("system tray");
+    assert.deepEqual(await calls(b, "daemon_set_paused"), [{ paused: false }]);
+    await b.load("accounts=1&daemon=error&tray=0");
+    await settings(b, "General");
+    await says("Not connected: Studio");
+    await says("AppIndicator and KStatusNotifierItem Support");
+  });
 });
 
 // The focus ring is drawn only in the window that has the keyboard: these run with that one alone.

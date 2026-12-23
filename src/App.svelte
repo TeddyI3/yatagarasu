@@ -1,12 +1,12 @@
 <script lang="ts">
   import "#lib/fonts.css";
   import "./app.css";
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { app } from "#lib/state.svelte.js";
-  import type { AttachmentRef } from "#lib/api.js";
+  import { errorText, type AttachmentRef } from "#lib/api.js";
   import Rail from "#lib/components/Rail.svelte";
   import Sidebar from "#lib/components/Sidebar.svelte";
   import MessageList from "#lib/components/MessageList.svelte";
@@ -25,6 +25,7 @@
   import { press, watchKeys } from "#lib/keys.js";
   import { t } from "#lib/i18n/index.js";
   import { roomFor } from "#lib/zoom.js";
+  import { parseTarget, type Target } from "#lib/tray.js";
 
   // native title bar: "Inbox — 3 unread · Yatagarasu"
   $effect(() => {
@@ -56,7 +57,9 @@
 
   onMount(watchKeys);
   onMount(() => {
-    app.init().catch((e) => app.notify(String(e), "error"));
+    // the window may have been opened to show something
+    const asked = (window as { __YATA_SHOW__?: unknown }).__YATA_SHOW__;
+    app.init(() => show(asked)).catch((e) => app.notify(String(e), "error"));
     // links clicked in emails: they arrive from on_new_window (Rust)
     const unlisten = [
       listen<string>("mail://open-link", (e) => app.requestOpenLink(e.payload)),
@@ -64,6 +67,9 @@
       listen<{ account: string }>("mail://changed", (e) => app.onServerChange(e.payload.account)),
       // IDLE connected or dropped: decides how much the periodic check is needed
       listen<{ account: string; ok: boolean }>("mail://idle", (e) => app.onIdleHealth(e.payload.account, e.payload.ok)),
+      // from the tray and the notifications, with the window already open
+      listen<string>("app://show", (e) => show(e.payload)),
+      listen("app://quit", () => app.quit(true, writing).catch((e) => app.notify(errorText(e), "error"))),
       // files dropped on the window: registered by Rust, only tokens arrive here
       listen<AttachmentRef[]>("composer://files", (e) => {
         if (!app.settingsOpen) app.attach(e.payload);
@@ -109,6 +115,25 @@
     return el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable;
   }
 
+  /** something typed that closing could lose */
+  let writing = $derived(!!(app.draft || cal.editing));
+  /** A clicked message, waiting for the window over the app to close. */
+  let waiting = $state<Target | null>(null);
+  /** What is open over the app stays: a message being written is not left for another place. */
+  function show(asked: unknown) {
+    const target = parseTarget(asked);
+    if (!target) return;
+    if (covered && target.to !== "refresh") waiting = target.to === "mail" ? target : waiting;
+    else open(target);
+  }
+  const open = (target: Target) => void app.show(target).catch((e) => app.notify(errorText(e), "error"));
+  $effect(() => {
+    if (!waiting || covered) return;
+    const target = waiting;
+    waiting = null;
+    untrack(() => open(target));
+  });
+
   /** a window is open over the app */
   let covered = $derived(!!(app.draft || app.settingsOpen || app.pendingLink || cal.editing || app.paletteOpen || app.question));
 
@@ -121,6 +146,11 @@
       e.preventDefault();
       return app.setZoom(zoom);
     }
+    // closes the window, as its button does: the background mail goes on, if it is enabled
+    if (press(e) === "command" && !e.shiftKey && e.key.toLowerCase() === "q") {
+      e.preventDefault();
+      return void app.quit(false, writing).catch((err) => app.notify(errorText(err), "error"));
+    }
     // the window in front has its own keys; and so has a control that used this one
     if (e.defaultPrevented || covered) return;
     // Alt, Super and what is pressed with them belong to the window manager
@@ -129,6 +159,11 @@
     const mod = how === "command";
     const k = e.key.toLowerCase();
     if (!mod && k.length === 1 && k !== " " && !app.letters) return;
+    if (k === "f5") {
+      e.preventDefault();
+      if (!e.repeat) app.mode === "calendar" ? cal.load(true) : app.refreshAll();
+      return;
+    }
     if (mod && k === "k") { e.preventDefault(); app.openPalette(); return; }
     if (mod && k === "b") { e.preventDefault(); app.toggleSidebar(); return; }
     if (mod && k === "1") { e.preventDefault(); app.setMode("mail"); return; }

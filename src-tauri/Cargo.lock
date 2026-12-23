@@ -6095,6 +6095,7 @@ dependencies = [
  "mail-parser",
  "mime_guess",
  "native-tls",
+ "png",
  "quick-xml",
  "regex-lite",
  "rusqlite",

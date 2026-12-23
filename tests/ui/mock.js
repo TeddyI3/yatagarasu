@@ -15,6 +15,7 @@
 //   lang=it             language                       ls.<key>=<value>  localStorage before the start
 (() => {
   const q = new URLSearchParams(location.search);
+  if (q.get("show")) window.__YATA_SHOW__ = q.get("show");
   if (q.get("lang")) window.__YATA_LANG__ = q.get("lang");
   if (q.get("reset") !== "0") localStorage.clear();
   for (const [k, v] of q) if (k.startsWith("ls.")) localStorage.setItem(k.slice(3), v);
@@ -126,7 +127,7 @@
   /** the keyring: window.__mock.keys.openai = "good" */
   const keys = ai === "service" && q.get("key") !== "none" ? { openai: q.get("key") ?? "good" } : {};
   const config = {
-    accounts, providers: providers.map((p) => ({ ...p, hasKey: !!keys[p.id] })), defaultProvider: providers[0]?.id ?? null, aiStyle: "", notifications: true,
+    accounts, providers: providers.map((p) => ({ ...p, hasKey: !!keys[p.id] })), defaultProvider: providers[0]?.id ?? null, aiStyle: "", notifications: true, alerts: true,
     sandboxAvailable: q.get("sandbox") !== "0", platform: "linux", oauthClients: { google: false, microsoft: false },
   };
   /** same answers as `status` in src-tauri/src/ai.rs */
@@ -195,6 +196,9 @@
     event("e7", "sun", "Sunny all day", 0, 0, 24, { allDay: true }),
     event("e8", "work", "Planning", -1, 10, 2),
   ];
+
+  /** ?daemon=running|paused|error|stopped, ?tray=0 for a desktop without one */
+  const daemon = (state) => ({ backend: "systemd", enabled: state !== "stopped", running: state !== "stopped", state, detail: state === "error" ? "Not connected: Studio" : "", tray: q.get("tray") !== "0" });
 
   const calendarErrors = () => accounts.filter((a) => among(window.__mock.offline, a.id)).map((a) => ({ account: a.id, message: "Could not resolve caldav.example.com" }));
 
@@ -290,8 +294,9 @@
     message_attachments: async () => [],
     save_attachment: async () => "~/Downloads/poster-v2.pdf",
     inline_part: async () => (await wait(60000), new ArrayBuffer(0)),
-    daemon_status: async () => ({ backend: "systemd", enabled: false, running: false }),
-    daemon_set_enabled: async ({ enabled }) => ({ backend: "systemd", enabled, running: enabled }),
+    daemon_status: async () => daemon(q.get("daemon") ?? "stopped"),
+    daemon_set_paused: async ({ paused }) => (window.__emit("daemon://status", daemon(paused ? "paused" : "running")), daemon(paused ? "paused" : "running")),
+    daemon_set_enabled: async ({ enabled }) => daemon(enabled ? "running" : "stopped"),
     diagnostics: async () => "Yatagarasu\nLinux",
     test_account: async () => "IMAP and SMTP work",
     save_account: async ({ input }) => ({ id: input.account.id, inKeyring: true }),
@@ -309,7 +314,7 @@
     "plugin:webview|set_webview_zoom": async ({ value }) => void (window.__mock.zoom = value),
     "plugin:app|version": async () => "0.0.0",
   };
-  for (const name of ["ai_cancel", "ai_input", "calendar_create", "calendar_update", "export_eml", "export_eml_many", "export_pdf", "mark_folder_read", "oauth_cancel", "open_link", "remove_attachment", "triage_put"]) command[name] = nothing;
+  for (const name of ["ai_cancel", "ai_input", "calendar_create", "calendar_update", "export_eml", "export_eml_many", "export_pdf", "mark_folder_read", "oauth_cancel", "open_link", "quit", "remove_attachment", "triage_put"]) command[name] = nothing;
 
   // ---------- the window Tauri gives the page ----------
   const listeners = {};
