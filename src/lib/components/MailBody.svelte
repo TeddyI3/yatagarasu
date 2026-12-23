@@ -169,6 +169,10 @@
         if (label) links.set(href, [...(links.get(href) ?? []), label]);
       }
     }
+    // The theme of the page is ours, whatever the mail declares (":root{color-scheme:light}" is
+    // common): if the frame's is not the app's, WebKit puts an opaque sheet, white or black, under it.
+    // Style rules lose to the one in srcdoc; an attribute with !important would not.
+    doc.documentElement.style.removeProperty("color-scheme");
     // <html> and <body> keep their attributes: a light text may count on the
     // dark ground set there, a right-to-left mail on its direction
     const shell = [doc.documentElement, doc.body].map((el) => (el.cloneNode(false) as HTMLElement).outerHTML.replace(/<\/\w+>$/, ""));
@@ -208,7 +212,8 @@
 <base target="_blank">
 <style>
   @font-face{font-family:"Geist";font-weight:100 900;font-display:block;src:url(${geistLatin}) format("woff2-variations")}
-  html{color-scheme:${scheme};overflow-y:hidden}
+  html{overflow-y:hidden}
+  html:root:root{color-scheme:${scheme}!important}
   html:root,html:root>body{height:auto!important;min-height:0!important;max-height:none!important}
   html,body{margin:0;padding:0;color:${c.fg}}
   body{font:14px/22px "Geist",-apple-system,"Segoe UI",system-ui,sans-serif;padding:4px 2px;overflow-wrap:anywhere}

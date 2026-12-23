@@ -52,6 +52,10 @@
     bodydark: `<html><body style="background:#111827;color:#e5e7eb;padding:16px"><p>Light text on a dark body.</p><p style="color:#f9fafb">Explicit light text.</p></body></html>`,
     owndark: `<style>.c{background:#ffffff;color:#222222;padding:12px}@media (prefers-color-scheme: dark){.c{background:#101418 !important;color:#e8e8e8 !important}}</style><div class="c">own dark rules</div>`,
     tiles: swatches.map((c) => `<div style="background:${c};color:#111111;padding:6px">dark on ${c}</div><div style="background:${c};color:#ffffff;padding:6px">white on ${c}</div>`).join(""),
+    // the sender declares the theme of the page: the engine then puts an opaque white sheet under it
+    scheme: `<html><head><meta name="color-scheme" content="light"><style>:root{color-scheme:light;supported-color-schemes:light}</style></head><body style="background-color:#f8f8f8"><p style="color:#333333">declared light</p></body></html>`,
+    schemeforced: `<html style="color-scheme:light only !important"><head><style>html:root{color-scheme:light !important}</style></head><body><p style="color:#333333">declared light, with force</p></body></html>`,
+    schemedark: `<html><head><style>:root{color-scheme:dark}</style></head><body><p style="color:#333333">declared dark</p></body></html>`,
     // as tall as the window they are in: the frame must not chase them
     vh: `<style>.p{padding-top:5vh}</style><div style="min-height:100vh;padding:20px;background:#eeeeee">full height</div><p class="p">after</p>`,
     full: `<html><head><style>html,body{height:100% !important}body{padding:20px;background:#eeeeee}</style></head><body><table height="100%"><tr><td>an old template</td></tr></table></body></html>`,

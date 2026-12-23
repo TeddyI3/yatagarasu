@@ -138,7 +138,7 @@ describe("the interface", { concurrency: WINDOWS * 2, skip }, () => {
   }
 
   // ---------- email in the theme of the app (issue #9) ----------
-  const kinds = ["person", "newsletter", "outlook", "darkmail", "named", "hsl", "gradient", "windowtext", "bodyonly", "bodydark", "owndark", "tiles"];
+  const kinds = ["person", "newsletter", "outlook", "darkmail", "named", "hsl", "gradient", "windowtext", "bodyonly", "bodydark", "owndark", "tiles", "scheme", "schemeforced", "schemedark"];
   const mailTexts = async (b) => (await b.js(texts)).filter((r) => r.mail);
   for (const kind of kinds) {
     ui(`mail ${kind}: no white, readable, fits`, "dark", async (b) => {
@@ -164,6 +164,16 @@ describe("the interface", { concurrency: WINDOWS * 2, skip }, () => {
       assert.deepEqual((await mailTexts(b)).filter((r) => r.ratio < r.needs), []);
     });
   }
+  ui("a mail that declares the dark theme gets no dark sheet", "light", async (b) => {
+    await b.load("accounts=1&body=schemedark");
+    await read()(b);
+    await b.settle();
+    const [x, y] = await b.js(() => {
+      const r = document.querySelector(".reader iframe").getBoundingClientRect();
+      return [Math.round(r.right - 4), Math.round(r.y + 4)];
+    });
+    assert.ok(decode(await b.shot()).at(x, y).every((v) => v > 240), "the card shows through");
+  });
   for (const theme of ["dark", "light"]) {
     ui("an email is on the card of the app, with no edge around it", theme, async (b) => {
       await b.load("accounts=1");
