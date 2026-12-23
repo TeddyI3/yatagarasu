@@ -231,13 +231,7 @@
     border-radius: 11px;
     background: var(--bg-elevated);
     box-shadow: var(--shadow-sheet);
-    animation: pop 0.14s ease-out;
-  }
-  @keyframes pop {
-    from {
-      transform: scale(0.97);
-      opacity: 0;
-    }
+    animation: var(--enter-pop);
   }
   .head {
     display: flex;

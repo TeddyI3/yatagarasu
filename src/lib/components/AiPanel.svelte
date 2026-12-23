@@ -1,9 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { app } from "#lib/state.svelte.js";
-  import { errorText } from "#lib/api.js";
   import { asksToSignIn } from "#lib/aistate.js";
-  import { prompts, streamAi, type AiStream } from "#lib/ai.js";
+  import { AiError, prompts, streamAi, wasCancelled, type AiStream } from "#lib/ai.js";
   import { confirmNoSecrets } from "#lib/secrets.js";
   import { press } from "#lib/keys.js";
   import Icon from "./Icon.svelte";
@@ -17,6 +16,8 @@
     text: string;
     streaming?: boolean;
     error?: string;
+    /** technical text of the error, closed */
+    detail?: string | null;
     /** the program wants a sign-in: done in the settings, inside its isolation */
     signIn?: boolean;
     stopped?: boolean;
@@ -36,7 +37,7 @@
     // opened with the keyboard: ready to type
     if (!("pointer" in document.documentElement.dataset)) field?.focus();
   });
-  const usable = (id: string) => (app.aiStatus?.find((s) => s.id === id)?.state ?? "available") === "available";
+  const usable = (id: string) => ["available", "checking"].includes(app.aiStatus?.find((s) => s.id === id)?.state ?? "checking");
   let field = $state<HTMLTextAreaElement>();
   let current: AiStream | null = null;
   let busy = $state(false);
@@ -83,22 +84,24 @@
   /** Sends the request of an entry, the first time or again after an error. */
   async function stream(entry: Entry) {
     if (busy) return;
-    Object.assign(entry, { text: "", error: undefined, signIn: false, stopped: false, streaming: true });
+    Object.assign(entry, { text: "", error: undefined, detail: null, signIn: false, stopped: false, streaming: true });
     busy = true;
     scrollDown();
-    current = streamAi(entry.prompt!, report.provider?.id ?? null, (chunk) => {
+    const asking = report.provider;
+    current = streamAi(entry.prompt!, asking?.id ?? null, (chunk) => {
       entry.text += chunk;
       scrollDown();
     });
     try {
       await current.done;
     } catch (e) {
-      const text = errorText(e);
-      if (text === t("Cancelled")) entry.stopped = true;
+      const { message, detail } = e as AiError;
+      if (wasCancelled(e)) entry.stopped = true;
       else {
-        entry.error = text;
-        entry.signIn = asksToSignIn(text);
-        // a program that is gone: the panel says so by itself
+        entry.error = message;
+        entry.detail = detail;
+        entry.signIn = asking?.kind === "command" && asksToSignIn(`${message}\n${detail ?? ""}`);
+        // a program that is gone, a key that is no longer good: the panel says so by itself
         app.checkAi();
       }
     } finally {
@@ -200,6 +203,7 @@
           {#if e.error}
             <div class="error">{e.error}</div>
             {#if e.signIn}<p class="hint">{t("The program wants you to sign in. In the settings press “Test” on this provider: the sign-in happens there, inside its isolation.")}</p>{/if}
+            {#if e.detail}<details class="hint"><summary>{t("Technical details")}</summary><pre>{e.detail}</pre></details>{/if}
           {:else if e.stopped}
             <p class="hint">{t("Stopped")}</p>
           {/if}
@@ -317,6 +321,19 @@
     font-size: 12.5px;
     margin: 0;
   }
+  .hint summary {
+    cursor: default;
+  }
+  .hint pre {
+    margin: 4px 0 0;
+    font: 12px/1.45 var(--font-mono);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 160px;
+    overflow: auto;
+    user-select: text;
+    -webkit-user-select: text;
+  }
   .chips {
     display: flex;
     flex-wrap: wrap;
@@ -416,7 +433,6 @@
     color: var(--danger);
     font-size: 12px;
     white-space: pre-wrap;
-    font-family: var(--font-mono);
     margin-top: 4px;
     user-select: text;
     -webkit-user-select: text;

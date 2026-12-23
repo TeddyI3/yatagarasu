@@ -3,7 +3,7 @@
   import { app } from "#lib/state.svelte.js";
   import { displayName, errorText, msgKey } from "#lib/api.js";
   import { shortDate } from "#lib/format.js";
-  import { streamAi, type AiStream } from "#lib/ai.js";
+  import { streamAi, wasCancelled, type AiStream } from "#lib/ai.js";
   import { categories, parseTriage, triagePrompt, type Category, type Triage } from "#lib/triage.js";
   import Icon from "./Icon.svelte";
   import ContextMenu, { type MenuItem } from "./ContextMenu.svelte";
@@ -300,7 +300,7 @@
       app.setTriage(entries);
       app.notify(res.size ? tn("{0} message sorted", "{0} messages sorted", res.size) : t("The AI did not return a valid classification"), res.size ? "info" : "error");
     } catch (e) {
-      if (e !== t("Cancelled")) app.notify(errorText(e), "error");
+      if (!wasCancelled(e)) app.notify(errorText(e), "error");
     } finally {
       triaging = null;
     }
@@ -497,7 +497,6 @@
     background: var(--bg-hover);
     box-shadow: inset 0 0 0 1px var(--field-edge);
     color: var(--text-2);
-    transition: box-shadow 0.15s;
   }
   .sfield:focus-within {
     box-shadow: inset 0 0 0 1px var(--accent);

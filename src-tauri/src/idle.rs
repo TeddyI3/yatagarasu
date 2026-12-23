@@ -4,7 +4,7 @@
 //! background daemon over D-Bus) and, for new unread messages, shows a system
 //! notification.
 
-use crate::{config, desktop, i18n, mail};
+use crate::{config, i18n, mail, notify};
 use imap::types::UnsolicitedResponse;
 use mail_parser::MessageParser;
 use std::{
@@ -27,9 +27,6 @@ const MAX_BACKOFF: Duration = Duration::from_secs(300);
 pub trait Sink: Send + Sync + 'static {
     fn changed(&self, account: &str);
     fn health(&self, account: &str, ok: bool);
-    /// Called with the system notification ID returned by `desktop::notify`,
-    /// so click actions (`ActionInvoked`) can be matched back to Yatagarasu.
-    fn notified(&self, _id: u32) {}
 }
 
 /// Stop and wake signal with an interruptible wait: whoever is sleeping
@@ -211,6 +208,8 @@ fn run(
 ) {
     let mut backoff = Duration::from_secs(15);
     let mut watermark: Option<Watermark> = None;
+    // refusals of the sign-in in a row: one may be a token that has just expired
+    let refusals = std::cell::Cell::new(0u32);
     let on_change = || sink.changed(&account_id);
     let health = |ok: bool| {
         if !stop.load(Ordering::SeqCst) {
@@ -230,7 +229,7 @@ fn run(
         let email = account.email.clone();
         let on_new = |s: &mut mail::Session, uids: &[u32]| {
             if config::load().notifications {
-                notify_new(s, &email, uids, sink.as_ref());
+                notify_new(s, &account_id, &email, uids);
             }
         };
         match watch_once(
@@ -242,7 +241,10 @@ fn run(
             epoch,
             &on_change,
             &on_new,
-            &|| health(true),
+            &|| {
+                refusals.set(0);
+                health(true);
+            },
         ) {
             Ok(()) if stop.load(Ordering::SeqCst) => return,
             Ok(()) => {
@@ -251,13 +253,20 @@ fn run(
                 stop.sleep(Duration::from_secs(2), stop.generation());
             }
             Err(_) if stop.load(Ordering::SeqCst) => return,
+            // the connection was closed on purpose, to open a new one: only that one tells how it is
             Err(_) if stop.generation() != epoch => {
-                health(false);
                 backoff = Duration::from_secs(5);
                 stop.sleep(Duration::from_secs(2), stop.generation());
             }
-            Err(_) => {
+            Err(e) => {
                 health(false);
+                if mail::sign_in_refused(&e) {
+                    refusals.set(refusals.get() + 1);
+                    // once, until a sign-in works again
+                    if refusals.get() == 2 && config::load().alerts {
+                        notify::send(&tr!("Sign-in refused"), &tr!("{0}: check the password or sign in again in the settings.", email), "settings");
+                    }
+                }
                 if stop.sleep(backoff, epoch) {
                     backoff = Duration::from_secs(5);
                     stop.sleep(Duration::from_secs(2), stop.generation());
@@ -328,11 +337,12 @@ fn watch_once(
         *watermark = Some(Watermark { uid_validity: v, next_uid });
     }
     *backoff = Duration::from_secs(15);
-    on_ready();
 
     if missed {
         fetch_new(&mut s, &mut next_uid, watermark, mbox.uid_validity, on_change, on_new)?;
     }
+    // after what arrived in the meantime: who waits for a check then knows whether there was something
+    on_ready();
 
     loop {
         if stop.load(Ordering::SeqCst) || stop.generation() != wake_gen {
@@ -373,11 +383,9 @@ fn watch_once(
     }
 }
 
-fn notify_new(s: &mut mail::Session, account: &str, uids: &[u32], sink: &dyn Sink) {
+fn notify_new(s: &mut mail::Session, id: &str, account: &str, uids: &[u32]) {
     if uids.len() > 3 {
-        if let Some(id) = desktop::notify(&tr!("{0} new messages", uids.len()), account) {
-            sink.notified(id);
-        }
+        notify::send(&tr!("{0} new messages", uids.len()), account, "inbox");
         return;
     }
     let set = uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
@@ -391,9 +399,8 @@ fn notify_new(s: &mut mail::Session, account: &str, uids: &[u32], sink: &dyn Sin
             .map(|a| a.name().map(str::to_string).unwrap_or_else(|| a.address().unwrap_or("").to_string()))
             .unwrap_or_default();
         let subject: String = msg.subject().map(str::to_string).unwrap_or_else(|| tr!("(no subject)")).chars().take(140).collect();
-        if let Some(id) = desktop::notify(if from.is_empty() { i18n::t("New message") } else { &from }, &subject) {
-            sink.notified(id);
-        }
+        let target = f.uid.map_or_else(|| "inbox".into(), |uid| format!("mail:{id}:{uid}"));
+        notify::send(if from.is_empty() { i18n::t("New message") } else { &from }, &subject, &target);
     }
 }
 

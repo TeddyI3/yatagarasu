@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { api, formatContact, type FullMessage } from "./api";
+import { api, errorText, formatContact, type FullMessage } from "./api";
 import { lang, locale, t } from "./i18n";
 
 export interface AiStream {
@@ -8,7 +8,21 @@ export interface AiStream {
   cancel: () => void;
 }
 
-/** Starts a request to the configured CLI and receives the output in pieces. */
+/** A request that failed: the message is for the user, whatever the provider. */
+export class AiError extends Error {
+  /** technical text, shown on request */
+  detail: string | null;
+  constructor(message: string, detail: string | null = null) {
+    super(message);
+    this.detail = detail;
+  }
+  get cancelled(): boolean {
+    return this.message === t("Cancelled");
+  }
+}
+export const wasCancelled = (e: unknown): boolean => e instanceof AiError && e.cancelled;
+
+/** Starts a request to the chosen provider and receives the output in pieces. */
 export function streamAi(
   prompt: string,
   providerId: string | null,
@@ -25,15 +39,15 @@ export function streamAi(
       }),
     );
     unlisten.push(
-      await listen<{ id: string; ok: boolean; error: string | null }>("ai://done", (e) => {
+      await listen<{ id: string; ok: boolean; error: string | null; detail?: string | null }>("ai://done", (e) => {
         if (e.payload.id !== id) return;
         unlisten.forEach((u) => u());
-        e.payload.ok ? resolve() : reject(e.payload.error ?? t("Unknown error"));
+        e.payload.ok ? resolve() : reject(new AiError(e.payload.error ?? t("Unknown error"), e.payload.detail));
       }),
     );
     (test && providerId ? api.aiTest(id, providerId) : api.aiRun(id, providerId, prompt)).catch((err) => {
       unlisten.forEach((u) => u());
-      reject(err);
+      reject(new AiError(errorText(err)));
     });
   });
   return { id, done, cancel: () => api.aiCancel(id) };

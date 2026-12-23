@@ -71,13 +71,7 @@
     background: var(--bg-elevated);
     box-shadow: var(--shadow-sheet);
     text-align: center;
-    animation: pop 0.2s cubic-bezier(0.2, 0.9, 0.3, 1.15);
-  }
-  @keyframes pop {
-    from {
-      transform: scale(0.96);
-      opacity: 0;
-    }
+    animation: var(--enter-sheet);
   }
   .icon {
     width: 44px;

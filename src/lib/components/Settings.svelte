@@ -2,14 +2,15 @@
   import { onMount, tick, untrack } from "svelte";
   import { getVersion } from "@tauri-apps/api/app";
   import { listen } from "@tauri-apps/api/event";
-  import { getMotion, setMotion, type Motion } from "#lib/motion.js";
+  import { getMotion, onSystemMotion, setMotion, type Motion } from "#lib/motion.js";
   import { app } from "#lib/state.svelte.js";
-  import { api, errorText, type Account, type AiProvider, type DaemonStatus, type OAuthSettings, type PresetInfo } from "#lib/api.js";
-  import { providerRisk, streamAi, type AiStream } from "#lib/ai.js";
+  import { api, errorText, type Account, type AiProvider, type AiService, type DaemonStatus, type OAuthSettings, type PresetInfo } from "#lib/api.js";
+  import { AiError, providerRisk, streamAi, type AiStream } from "#lib/ai.js";
   import { initials } from "#lib/format.js";
   import { inFront, modal } from "#lib/dialog.js";
   import { press } from "#lib/keys.js";
   import Icon from "./Icon.svelte";
+  import ServiceFields from "./ServiceFields.svelte";
   import { ZOOMS } from "#lib/zoom.js";
   import { t } from "#lib/i18n/index.js";
 
@@ -287,26 +288,47 @@
     reply: string;
   }
   let tests = $state<Record<string, TestRun>>({});
-  const aiForm = () => JSON.stringify([$state.snapshot(providers), defaultProvider, aiStyle]);
-  const aiSaved = $derived(JSON.stringify([app.config?.providers ?? [], app.config?.defaultProvider ?? null, app.config?.aiStyle ?? ""]));
-  let aiDirty = $derived(aiForm() !== aiSaved);
+  /** keys typed and not saved yet, by provider; "" = forget the stored one */
+  let keys = $state<Record<string, string | undefined>>({});
+  const typedKeys = () => Object.fromEntries(Object.entries($state.snapshot(keys)).filter((k): k is [string, string] => k[1] !== undefined && providers.some((p) => p.id === k[0])));
+  /** what the user can change of a provider */
+  const fieldsOf = (p: AiProvider) => [p.id, p.name, p.kind, p.endpoint, p.model, p.command, p.sandbox, p.allow];
+  const aiForm = () => JSON.stringify([providers.map(fieldsOf), defaultProvider, aiStyle]);
+  const aiSaved = $derived(JSON.stringify([(app.config?.providers ?? []).map(fieldsOf), app.config?.defaultProvider ?? null, app.config?.aiStyle ?? ""]));
+  let aiDirty = $derived(aiForm() !== aiSaved || Object.keys(typedKeys()).length > 0);
+  const savedOf = (p: AiProvider) => app.config?.providers.find((x) => x.id === p.id);
+  /** the stored key goes with the address it was typed for (the backend forgets it otherwise) */
+  const keyStored = (p: AiProvider) => !!p.hasKey && savedOf(p)?.endpoint === p.endpoint.trim();
   /** What is known of a provider: nothing until it is saved, since only then the backend looks at it. */
   function statusOf(p: AiProvider) {
-    const before = app.config?.providers.find((x) => x.id === p.id);
-    if (!before || before.command !== p.command || before.sandbox !== p.sandbox || before.allow.join() !== p.allow.join()) return { state: "unsaved" as const, problem: null };
+    const before = savedOf(p);
+    if (!before || keys[p.id] !== undefined || before.endpoint !== p.endpoint || before.model !== p.model || before.command !== p.command || before.sandbox !== p.sandbox || before.allow.join() !== p.allow.join()) return { state: "unsaved" as const, problem: null };
     return app.aiStatus?.find((s) => s.id === p.id) ?? null;
   }
   const STATUS = {
     available: { cls: "good", get label() { return t("Available"); }, get title() { return t("The program is on this computer. “Test” also checks that it answers and that you are signed in."); } },
     incomplete: { cls: "warn", get label() { return t("Incomplete"); }, title: "" },
     unavailable: { cls: "bad", get label() { return t("Not available"); }, title: "" },
+    checking: { cls: "", get label() { return t("Checking…"); }, title: "" },
     unsaved: { cls: "", get label() { return t("Not saved yet"); }, title: "" },
   };
+  const REASON = {
+    get auth() { return t("Key not accepted"); },
+    get endpoint() { return t("Wrong address"); },
+    get model() { return t("Model not available"); },
+    get limit() { return t("Limit reached"); },
+  } as Record<string, string | undefined>;
+  function badgeOf(p: AiProvider, s: NonNullable<ReturnType<typeof statusOf>>) {
+    const known = STATUS[s.state];
+    if (p.kind !== "command" && s.state === "available") return { cls: known.cls, label: t("Connected"), title: t("The service answered: address, key and model are right.") };
+    return { cls: known.cls, label: ("reason" in s && REASON[s.reason ?? ""]) || known.label, title: known.title || (s.problem ?? "") };
+  }
   let addOpen = $state(false);
   const sandboxOk = app.config?.sandboxAvailable ?? false;
   const isLinux = app.config?.platform === "linux";
 
   let presets = $state<PresetInfo[]>([]);
+  let services = $state<AiService[]>([]);
   // installed CLIs are looked up only when the Assistant tab opens
   let presetsAsked = false;
   $effect(() => {
@@ -314,6 +336,7 @@
     presetsAsked = true;
     app.checkAi();
     api.aiPresets().then((p) => (presets = p)).catch(() => {});
+    api.aiServices().then((s) => (services = s)).catch((e) => app.notify(errorText(e), "error"));
   });
   const program = (cmd: string) => cmd.trim().split(/\s+/)[0]?.split("/").pop() ?? "";
   /** CLIs found on the computer and not configured yet */
@@ -326,26 +349,50 @@
     const base = preset?.name ?? t("New provider");
     let id = preset?.id ?? (base.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "provider");
     while (providers.some((p) => p.id === id)) id += "-2";
-    providers.push({ id, name: base, command: preset?.command ?? "", sandbox: true, allow: [] });
+    providers.push({ id, name: base, kind: "command", endpoint: "", model: "", command: preset?.command ?? "", sandbox: true, allow: [] });
     if (!defaultProvider) defaultProvider = id;
     addOpen = false;
   }
 
+  function addService(s: AiService) {
+    let id = s.kind;
+    // also not one that is being removed: it would get its key
+    while ([...providers, ...(app.config?.providers ?? [])].some((p) => p.id === id)) id += "-2";
+    providers.push({ id, name: s.name, kind: s.kind, endpoint: "", model: "", command: "", sandbox: true, allow: [] });
+    if (!defaultProvider) defaultProvider = id;
+    addOpen = false;
+  }
+  /** enough is filled in to try it */
+  function testable(p: AiProvider) {
+    if (p.kind === "command") return !!p.command.trim();
+    const s = services.find((x) => x.kind === p.kind);
+    return !!s && !!p.model.trim() && (!s.customAddress || !!p.endpoint.trim()) && (!s.needsKey || !!keys[p.id] || (keyStored(p) && keys[p.id] !== ""));
+  }
+
   function removeProvider(id: string) {
     providers = providers.filter((p) => p.id !== id);
+    delete keys[id];
     if (defaultProvider === id) defaultProvider = providers[0]?.id ?? null;
   }
 
-  /** The backend asks for confirmation with a native dialog for new commands or reduced isolation (AUD-007). */
+  /** The backend asks for confirmation with a native dialog for new commands, reduced isolation and new services (AUD-007). */
   async function saveAi(close = true): Promise<boolean> {
     try {
-      await api.saveAiSettings($state.snapshot(providers), defaultProvider, aiStyle);
+      await api.saveAiSettings($state.snapshot(providers), defaultProvider, aiStyle, typedKeys());
     } catch (e) {
-      app.notify(errorText(e) === t("Change cancelled") ? t("Change cancelled: command not allowed") : errorText(e), "error");
+      app.notify(errorText(e) === t("Change cancelled") ? t("Change cancelled: provider not allowed") : errorText(e), "error");
       return false;
     }
+    keys = {};
+    app.aiStatus = null; // about the settings of before
     await app.reloadConfig();
-    await app.checkAi();
+    // as the backend wrote them, and whether there is a key
+    for (const p of providers) {
+      const now = savedOf(p);
+      if (now && p.kind !== "command") Object.assign(p, { endpoint: now.endpoint, model: now.model, hasKey: now.hasKey, keyFallback: now.keyFallback });
+    }
+    // a service may take long to answer: it is not waited for
+    app.checkAi();
     if (close) {
       app.notify(t("AI settings saved"));
       app.settingsOpen = false;
@@ -377,9 +424,11 @@
     } catch (e) {
       run.ok = false;
       run.error = errorText(e);
+      if (p.kind !== "command" && e instanceof AiError && e.detail) push(e.detail, true);
     } finally {
       run.running = false;
       run.stream = undefined;
+      if (p.kind !== "command") app.checkAi();
     }
   }
 
@@ -401,6 +450,7 @@
 
   // ---------- general ----------
   let notifications = $state(app.config?.notifications ?? true);
+  let alerts = $state(app.config?.alerts ?? true);
   let daemon = $state<DaemonStatus | null>(null);
   let daemonBusy = $state(false);
   let daemonAsked = false;
@@ -433,13 +483,24 @@
       daemonBusy = false;
     }
   }
+  async function resumeDaemon() {
+    daemonBusy = true;
+    try {
+      await api.daemonSetPaused(false); // the new state arrives with "daemon://status"
+    } catch (e) {
+      app.notify(errorText(e), "error");
+    } finally {
+      daemonBusy = false;
+    }
+  }
   let version = $state("");
   // applied at once, like the other appearance settings of the system
   let motion = $state<Motion>(getMotion());
   function chooseMotion(m: Motion) {
-    motion = m;
     setMotion(m);
+    motion = getMotion();
   }
+  $effect(() => onSystemMotion(() => (motion = getMotion())));
   getVersion().then((v) => (version = v)).catch(() => {});
   let checking = $state(false);
   async function checkNow() {
@@ -480,10 +541,11 @@
   /** applied at once, like the rest of this section */
   async function saveNotifications() {
     try {
-      await api.savePreferences(notifications);
+      await api.savePreferences(notifications, alerts);
       await app.reloadConfig();
     } catch (e) {
-      notifications = !notifications;
+      notifications = app.config?.notifications ?? true;
+      alerts = app.config?.alerts ?? true;
       app.notify(errorText(e), "error");
     }
   }
@@ -741,15 +803,18 @@
         </div>
       {:else if tab === "ai"}
         <p class="intro">
-          {t("The assistant runs an AI program installed on this computer, such as Claude Code, Codex or Ollama. An email goes to it only when you ask for something, and only to the program you choose here.")}
+          {t("The assistant works with the AI provider you choose: a service with your API key, or a program on this computer. An email goes to it only when you ask for something, and only to the provider you use.")}
         </p>
         <details class="intro">
-          <summary>{t("How it works, and what the program can see")}</summary>
+          <summary>{t("How it works, and what the provider can see")}</summary>
+          <p>
+            {t("A service receives the text of the emails you use the assistant on, over an encrypted connection, and nothing else. Its key stays in the system keyring and is sent only to the address it was typed for. Every new service must be approved in a system window.")}
+          </p>
           <p>
             {t("Yatagarasu works with any AI that has a command line, local or remote. The prompt is sent on stdin, or written to a private file whose path replaces {prompt_file} (or, not recommended, passed in place of {prompt}). The answer is read from stdout. Every new command must be approved in a system window.")}
           </p>
           <p>
-            {t("Yatagarasu keeps no AI keys and no AI passwords: each program signs in by itself, with “Test”, and keeps its own sign-in.")}
+            {t("Programs sign in by themselves, with “Test”, and keep their own sign-in: a program such as Claude Code needs no API key here, and its sign-in does not work as one.")}
           </p>
           <p>
             {t("There are no MCP servers to connect, on purpose: the text of an email comes from strangers and could use them. The command for Claude Code turns tools and MCP off; the programs marked “agentic” have tools of their own, so leave isolation on.")}
@@ -775,17 +840,18 @@
 
         <div class="providers">
           {#if !providers.length}
-            <p class="none"><b>{t("The assistant is not set up")}</b> {t("Add a program here below, test it, then save. You can add more than one and choose it each time from the assistant.")}</p>
+            <p class="none"><b>{t("The assistant is not set up")}</b> {t("Add a service or a program here below, test it, then save. You can add more than one and choose it each time from the assistant.")}</p>
           {/if}
           {#each providers as p (p.id)}
-            {@const risk = providerRisk(p.command)}
+            {@const service = p.kind === "command" ? null : services.find((s) => s.kind === p.kind)}
+            {@const risk = p.kind === "command" ? providerRisk(p.command) : "safe"}
             {@const status = statusOf(p)}
             <div class="provider">
               <input type="radio" name="default" value={p.id} bind:group={defaultProvider} title={t("Default")} aria-label={t("Use {0} by default", p.name)} />
               <div class="pfields">
                 <div class="name-row">
                   <input class="field name" bind:value={p.name} aria-label={t("Name")} />
-                  {#if status}<span class="state {STATUS[status.state].cls}" title={STATUS[status.state].title || status.problem}><i></i>{STATUS[status.state].label}</span>{/if}
+                  {#if status}{@const badge = badgeOf(p, status)}<span class="state {badge.cls}" title={badge.title}><i></i>{badge.label}</span>{/if}
                   {#if risk === "safe"}
                     <span class="risk safe" title={t("No tools: receives text only")}>{t("text only")}</span>
                   {:else if risk === "agentic"}
@@ -793,28 +859,34 @@
                   {:else}
                     <span class="risk unknown" title={t("Check that this program has no access to files or tools")}>{t("to check")}</span>
                   {/if}
-                  {#if p.sandbox && sandboxOk && isLinux}
+                  {#if p.kind === "command" && p.sandbox && sandboxOk && isLinux}
                     <span class="risk safe" title={t("Run with bubblewrap: no access to home")}>{t("isolated")}</span>
                   {/if}
                 </div>
-                <div class="cmd">
-                  <Icon name="terminal" size={14} />
-                  <input class="field mono" bind:value={p.command} aria-label={t("Command")} placeholder={'claude -p --tools ""'} spellcheck="false" />
-                </div>
+                {#if service}
+                  <ServiceFields {p} {service} stored={keyStored(p)} bind:typed={keys[p.id]} save={() => saveAi(false)} />
+                {:else if p.kind === "command"}
+                  <div class="cmd">
+                    <Icon name="terminal" size={14} />
+                    <input class="field mono" bind:value={p.command} aria-label={t("Command")} placeholder={'claude -p --tools ""'} spellcheck="false" />
+                  </div>
+                {/if}
                 {#if status?.problem}<p class="problem {STATUS[status.state].cls}">{status.problem}</p>{/if}
-                <label class="check">
-                  <input type="checkbox" bind:checked={p.sandbox} />
-                  {t("Isolation (bubblewrap)")}{#if !isLinux}<span class="muted"> · {t("available on Linux only")}</span>{/if}
-                </label>
-                {#if p.sandbox}
-                  <input
-                    class="field mono small-field"
-                    value={p.allow.join(", ")}
-                    oninput={(e) => (p.allow = (e.currentTarget as HTMLInputElement).value.split(",").map((x) => x.trim()).filter(Boolean))}
-                    placeholder={t("Extra allowed folders, e.g. ~/Documents/Templates (optional)")}
-                    aria-label={t("Extra allowed folders")}
-                    spellcheck="false"
-                  />
+                {#if p.kind === "command"}
+                  <label class="check">
+                    <input type="checkbox" bind:checked={p.sandbox} />
+                    {t("Isolation (bubblewrap)")}{#if !isLinux}<span class="muted"> · {t("available on Linux only")}</span>{/if}
+                  </label>
+                  {#if p.sandbox}
+                    <input
+                      class="field mono small-field"
+                      value={p.allow.join(", ")}
+                      oninput={(e) => (p.allow = (e.currentTarget as HTMLInputElement).value.split(",").map((x) => x.trim()).filter(Boolean))}
+                      placeholder={t("Extra allowed folders, e.g. ~/Documents/Templates (optional)")}
+                      aria-label={t("Extra allowed folders")}
+                      spellcheck="false"
+                    />
+                  {/if}
                 {/if}
                 {#if tests[p.id]}
                   {@const run = tests[p.id]}
@@ -844,7 +916,7 @@
                 {#if tests[p.id]?.running}
                   <button class="btn small" onclick={() => tests[p.id].stream?.cancel()}>{t("Stop")}</button>
                 {:else}
-                  <button class="btn small" disabled={!p.command.trim()} onclick={() => testProvider(p)}>{t("Test")}</button>
+                  <button class="btn small" disabled={!testable(p)} onclick={() => testProvider(p)}>{t("Test")}</button>
                 {/if}
                 <button class="tb-btn" aria-label={t("Remove {0}", p.name)} title={t("Remove")} onclick={() => removeProvider(p.id)}><Icon name="trash" size={15} /></button>
               </div>
@@ -856,6 +928,11 @@
           <button class="btn" aria-expanded={addOpen} onclick={() => (addOpen = !addOpen)}><Icon name="plus" size={14} /> {t("Add provider")}</button>
           {#if addOpen}
             <div class="menu">
+              <p>{t("Services, with an API key")}</p>
+              {#each services as s (s.kind)}
+                <button onclick={() => addService(s)}><b>{s.name}</b><span>{s.note}</span></button>
+              {/each}
+              <p>{t("Programs on this computer")}</p>
               {#each sortedPresets as pr (pr.id)}
                 <button onclick={() => addProvider(pr)}>
                   <b>{pr.name}</b><span>{pr.note}{#if pr.installed}{" · "}<em>{t("installed")}</em>{/if}</span><code>{pr.command}</code>
@@ -877,13 +954,25 @@
           </span>
         </label>
 
+        <label class="check big">
+          <input type="checkbox" bind:checked={alerts} onchange={saveNotifications} />
+          <span>
+            <b>{t("Notifications for problems")}</b>
+            <small>{t("Only for what needs you: a sign-in that your provider refuses, or background mail that stopped.")}</small>
+          </span>
+        </label>
+
         <div class="about">
           <div>
             <b class="daemon-title">
               {t("Background mail daemon")}
               {#if daemon && daemon.backend !== "unsupported"}
-                <span class="pill" class:on={daemon.running}>
-                  {#if daemon.running && daemon.enabled}
+                <span class="pill" class:on={daemon.running && daemon.state !== "paused" && daemon.state !== "error"}>
+                  {#if daemon.running && daemon.state === "paused"}
+                    {t("Paused")}
+                  {:else if daemon.running && daemon.state === "error"}
+                    {t("Not connected")}
+                  {:else if daemon.running && daemon.enabled}
                     {daemon.backend === "systemd" ? t("Active · systemd") : t("Active")}
                   {:else if daemon.running}
                     {t("Active (manual)")}
@@ -902,10 +991,21 @@
                 {t("Keeps watching for new mail even when Yatagarasu is closed and starts automatically at login, without keeping a window in memory.")}
               {/if}
             </small>
+            {#if daemon?.running && daemon.state === "error"}<small class="warn-inline">{daemon.detail}</small>{/if}
+            {#if daemon?.running}
+              <small>
+                {daemon.tray
+                  ? t("Its icon is in the system tray: from there you can open the window, check for mail, pause or quit.")
+                  : t("This desktop shows no tray icons, so the daemon has none. On GNOME, install the extension “AppIndicator and KStatusNotifierItem Support”.")}
+              </small>
+            {/if}
             {#if daemon?.enabled && !notifications}
               <small class="warn-inline">{t("Turn on “Notifications for new mail” above to see desktop alerts.")}</small>
             {/if}
           </div>
+          {#if daemon?.running && daemon.state === "paused"}
+            <button class="btn primary" disabled={daemonBusy} onclick={resumeDaemon}>{t("Resume")}</button>
+          {/if}
           {#if daemon && daemon.backend !== "unsupported"}
             <button
               class="btn"
@@ -933,12 +1033,12 @@
 
         <div class="about">
           <div>
-            <b>{t("Animations")}</b>
-            <small>{t("macOS style: smooth transitions for windows, menus and panels, run by the GPU. Reduced: almost no movement.")}</small>
+            <b>{t("Motion & Animations")}</b>
+            <small>{t("Choose how interface animations and transitions behave throughout the application. Until you change it, this follows the system.")}</small>
           </div>
-          <div class="segmented small motion" role="group" aria-label={t("Animations")}>
-            <button class:on={motion === "full"} aria-pressed={motion === "full"} onclick={() => chooseMotion("full")}>{t("macOS style")}</button>
-            <button class:on={motion === "reduced"} aria-pressed={motion === "reduced"} onclick={() => chooseMotion("reduced")}>{t("Reduced")}</button>
+          <div class="segmented small motion" role="group" aria-label={t("Motion & Animations")}>
+            <button class:on={motion === "smooth"} aria-pressed={motion === "smooth"} onclick={() => chooseMotion("smooth")}>{t("Smooth animations")}</button>
+            <button class:on={motion === "reduced"} aria-pressed={motion === "reduced"} onclick={() => chooseMotion("reduced")}>{t("Reduced motion")}</button>
           </div>
         </div>
 
@@ -1045,13 +1145,7 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    animation: pop 0.22s cubic-bezier(0.2, 0.9, 0.3, 1.15);
-  }
-  @keyframes pop {
-    from {
-      transform: translateY(10px) scale(0.97);
-      opacity: 0;
-    }
+    animation: var(--enter-sheet);
   }
   header {
     position: relative;
@@ -1405,6 +1499,12 @@
     box-shadow: inset 0 0 0 1px var(--separator);
     display: flex;
     flex-direction: column;
+  }
+  .menu p {
+    margin: 6px 10px 2px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-2);
   }
   .menu button {
     display: grid;

@@ -442,6 +442,16 @@ pub fn connect_with_handle(account: &Account, creds: &Creds) -> Result<(Session,
     Ok((session, handle))
 }
 
+/// Whether the server answered "no" to the sign-in, as opposed to not being
+/// reachable or being busy: only the user can do something about it.
+pub fn sign_in_refused(error: &str) -> bool {
+    let from = |template: &'static str| error.starts_with(template.split('{').next().unwrap_or_default());
+    (from(i18n::t("IMAP login failed: {0}{1}")) || from(i18n::t("IMAP OAuth sign-in failed: {0}")))
+        && error.contains("No Response: ")
+        && !["UNAVAILABLE", "INUSE", "LIMIT"].iter().any(|busy| error.contains(busy))
+        || error.contains("invalid_grant")
+}
+
 /// Large providers do not accept the account password for IMAP/SMTP: explains
 /// what is needed instead.
 pub fn password_hint(host: &str) -> &'static str {

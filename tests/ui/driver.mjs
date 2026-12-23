@@ -1,5 +1,5 @@
 // A small W3C WebDriver client, enough for WebKitGTK (the engine of the app on Linux).
-export const KEY = { shift: "\uE008", ctrl: "\uE009", alt: "\uE00A", meta: "\uE03D", tab: "\uE004", enter: "\uE007", esc: "\uE00C", up: "\uE013", down: "\uE015", left: "\uE012", right: "\uE014", home: "\uE011", end: "\uE010", del: "\uE017", back: "\uE003", pageDown: "\uE00F" };
+export const KEY = { shift: "\uE008", ctrl: "\uE009", alt: "\uE00A", meta: "\uE03D", tab: "\uE004", enter: "\uE007", esc: "\uE00C", up: "\uE013", down: "\uE015", left: "\uE012", right: "\uE014", home: "\uE011", end: "\uE010", del: "\uE017", back: "\uE003", pageDown: "\uE00F", f5: "\uE035" };
 
 /** Opens a window through the driver at `port`. */
 export async function open(port, { binary, args }) {

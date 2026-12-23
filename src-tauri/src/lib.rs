@@ -10,8 +10,13 @@ mod desktop;
 mod export;
 mod idle;
 mod mail;
+mod notify;
 mod oauth;
+#[cfg(target_os = "linux")]
+mod renderer;
 mod sandbox;
+#[cfg(target_os = "linux")]
+mod tray;
 mod smtp;
 mod update;
 #[cfg(test)]
@@ -64,12 +69,23 @@ struct PublicAccount {
     secret_fallback: bool,
 }
 
-/// Configuration sent to the UI: without passwords or tokens.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PublicProvider {
+    #[serde(flatten)]
+    provider: AiProvider,
+    /// a key is stored
+    has_key: bool,
+    /// key in the configuration file because the keyring is missing
+    key_fallback: bool,
+}
+
+/// Configuration sent to the UI: without passwords, tokens or keys.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PublicConfig {
     accounts: Vec<PublicAccount>,
-    providers: Vec<AiProvider>,
+    providers: Vec<PublicProvider>,
     default_provider: Option<String>,
     ai_style: String,
     notifications: bool,
@@ -104,7 +120,15 @@ fn public_config() -> PublicConfig {
                     account: Account { fallback_password: None, ..a },
                 })
                 .collect(),
-            providers: cfg.providers,
+            providers: cfg
+                .providers
+                .into_iter()
+                .map(|p| PublicProvider {
+                    has_key: !p.is_command() && config::ai_key(&p.id).is_some(),
+                    key_fallback: cfg.ai_keys.contains_key(&p.id),
+                    provider: p,
+                })
+                .collect(),
             default_provider: cfg.default_provider,
             ai_style: cfg.ai_style,
             notifications: cfg.notifications,
@@ -383,10 +407,11 @@ fn oauth_cancel() {
 }
 
 #[tauri::command]
-async fn save_preferences(app: AppHandle, notifications: bool) -> Res<()> {
+async fn save_preferences(app: AppHandle, notifications: bool, alerts: bool) -> Res<()> {
     blocking(move || {
         let mut cfg = config::load();
         cfg.notifications = notifications;
+        cfg.alerts = alerts;
         config::save(&cfg)?;
         daemon::sync_or_reload(&app);
         Ok(())
@@ -406,43 +431,136 @@ async fn daemon_set_enabled(app: AppHandle, enabled: bool) -> Res<daemon::Daemon
     Ok(st)
 }
 
+#[tauri::command]
+async fn daemon_set_paused(paused: bool) -> Res<daemon::DaemonStatus> {
+    blocking(move || daemon::set_paused(paused)).await
+}
+
+/// Closes the window; `daemon`: and stops the background mail, as chosen in the tray.
+#[tauri::command]
+async fn quit(app: AppHandle, daemon: bool) -> Res<()> {
+    if daemon {
+        blocking(|| {
+            daemon::quit();
+            Ok(())
+        })
+        .await?;
+    }
+    app.exit(0);
+    Ok(())
+}
+
+/// `--show=<target>`: what the window opens on (from the tray or a notification). The page knows the
+/// targets (src/lib/tray.ts); here only their characters are checked.
+fn show_argument(args: impl Iterator<Item = String>) -> String {
+    let safe = |s: &String| s.len() <= 80 && s.chars().all(|c| c.is_ascii_alphanumeric() || ":-_".contains(c));
+    args.filter_map(|a| a.strip_prefix("--show=").map(str::to_string)).find(safe).unwrap_or_default()
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AiSettings {
     providers: Vec<AiProvider>,
     default_provider: Option<String>,
     ai_style: String,
+    /// keys typed now, by provider; empty = forget the stored one
+    #[serde(default)]
+    keys: HashMap<String, String>,
 }
 
-/// Every new command, or one with reduced isolation, must be confirmed in a
-/// NATIVE dialog: even a hypothetical XSS in the webview could not click it (AUD-007).
+/// Every new command, or one with reduced isolation, and every new service the
+/// emails would go to, must be confirmed in a NATIVE dialog: even a
+/// hypothetical XSS in the webview could not click it (AUD-007).
 #[tauri::command]
 async fn save_ai_settings(app: AppHandle, settings: AiSettings) -> Res<()> {
-    let mut cfg: AppConfig = config::load();
-    let changes = ai_changes_needing_approval(&cfg.providers, &settings.providers);
-    if !changes.is_empty() {
-        let list = changes.join("\n");
-        let allowed = tokio::task::spawn_blocking(move || {
+    blocking(move || {
+        let new = tidy_providers(settings.providers, &settings.keys)?;
+        let old = config::load().providers;
+        let ask = |title: &'static str, text: String| {
             app.dialog()
-                .message(tr!(
-                    "For AI features Yatagarasu will run on your computer:\n\n{0}\n\nThe text of your emails will be passed to this program. Allow only commands you trust.",
-                    list
-                ))
-                .title(i18n::t("Allow a new AI command?"))
+                .message(text)
+                .title(i18n::t(title))
                 .kind(MessageDialogKind::Warning)
                 .buttons(MessageDialogButtons::OkCancelCustom(tr!("Allow"), tr!("Cancel")))
                 .blocking_show()
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-        if !allowed {
+        };
+        let commands = ai_changes_needing_approval(&old, &new);
+        if !commands.is_empty()
+            && !ask("Allow a new AI command?", tr!(
+                "For AI features Yatagarasu will run on your computer:\n\n{0}\n\nThe text of your emails will be passed to this program. Allow only commands you trust.",
+                commands.join("\n")
+            ))
+        {
             return Err(tr!("Change cancelled"));
         }
+        let services = ai_services_needing_approval(&old, &new);
+        if !services.is_empty()
+            && !ask("Allow a new AI service?", tr!(
+                "For AI features Yatagarasu will send over the network to:\n\n{0}\n\nThis service will receive the text of the emails you use the assistant on. Allow only services you trust.",
+                services.join("\n")
+            ))
+        {
+            return Err(tr!("Change cancelled"));
+        }
+        // read again: the questions may have been open for a while
+        let mut cfg: AppConfig = config::load();
+        apply_ai_settings(&mut cfg, new, &settings.keys);
+        cfg.default_provider = settings.default_provider;
+        cfg.ai_style = settings.ai_style;
+        config::save(&cfg)
+    })
+    .await
+}
+
+/// Checks what the interface sent, and keeps for each provider only the fields of its kind.
+fn tidy_providers(providers: Vec<AiProvider>, keys: &HashMap<String, String>) -> Res<Vec<AiProvider>> {
+    let mut seen = HashSet::new();
+    providers
+        .into_iter()
+        .map(|p| {
+            if p.id.is_empty() || !seen.insert(p.id.clone()) {
+                return Err(tr!("Two providers have the same identifier"));
+            }
+            if p.is_command() {
+                return Ok(AiProvider { endpoint: String::new(), model: String::new(), ..p });
+            }
+            if let Some(key) = keys.get(&p.id) {
+                ai::api::check_key(&p.kind, key.trim())?;
+            }
+            Ok(AiProvider { endpoint: p.endpoint.trim().into(), model: p.model.trim().into(), command: String::new(), sandbox: true, allow: vec![], ..p })
+        })
+        .collect()
+}
+
+/// Puts the providers in the configuration and their keys in the keyring. A
+/// stored key is bound to the service it was typed for: a provider that is
+/// gone, or that points elsewhere, loses it (as for the passwords of the accounts).
+fn apply_ai_settings(cfg: &mut AppConfig, new: Vec<AiProvider>, keys: &HashMap<String, String>) {
+    for old in std::mem::take(&mut cfg.providers).iter().filter(|p| !p.is_command()) {
+        let same = new.iter().any(|p| p.id == old.id && p.kind == old.kind && ai::api::destination(p) == ai::api::destination(old));
+        if !same {
+            cfg.delete_ai_key(&old.id);
+        }
     }
-    cfg.providers = settings.providers;
-    cfg.default_provider = settings.default_provider;
-    cfg.ai_style = settings.ai_style;
-    config::save(&cfg)
+    for p in new.iter().filter(|p| !p.is_command()) {
+        match keys.get(&p.id).map(|k| k.trim()) {
+            Some("") => cfg.delete_ai_key(&p.id),
+            Some(key) => cfg.set_ai_key(&p.id, key),
+            None => {}
+        }
+    }
+    cfg.providers = new;
+}
+
+/// Services the emails did not go to until now.
+fn ai_services_needing_approval(old: &[AiProvider], new: &[AiProvider]) -> Vec<String> {
+    let known: HashSet<_> = old.iter().filter_map(ai::api::destination).collect();
+    let mut seen = HashSet::new();
+    new.iter()
+        .filter_map(ai::api::destination)
+        .filter(|d| !known.contains(d) && seen.insert(d.clone()))
+        .map(|(name, address)| format!("  {name}\n    {address}"))
+        .collect()
 }
 
 /// New commands and relaxed isolation (turned off or folders added): these
@@ -450,7 +568,7 @@ async fn save_ai_settings(app: AppHandle, settings: AiSettings) -> Res<()> {
 fn ai_changes_needing_approval(old: &[AiProvider], new: &[AiProvider]) -> Vec<String> {
     let mut seen = HashSet::new();
     new.iter()
-        .filter(|p| !p.command.trim().is_empty())
+        .filter(|p| p.is_command() && !p.command.trim().is_empty())
         .filter_map(|p| {
             let cmd = p.command.trim();
             let prev: Vec<&AiProvider> = old.iter().filter(|o| o.command.trim() == cmd).collect();
@@ -1083,11 +1201,42 @@ async fn ai_presets() -> Vec<ai::PresetInfo> {
     tauri::async_runtime::spawn_blocking(ai::presets).await.unwrap_or_default()
 }
 
-/// Whether each saved provider can work now, without running it. Only saved
-/// ones: a page must not be able to ask about any file on the computer.
+/// AI services Yatagarasu can connect to.
+#[tauri::command]
+fn ai_services() -> Vec<ai::api::Service> {
+    ai::api::services()
+}
+
+/// Whether each saved provider can work now, without running it or using the
+/// network. Only saved ones: a page must not be able to ask about any file on
+/// the computer.
 #[tauri::command]
 async fn ai_status() -> Res<Vec<ai::ProviderStatus>> {
     blocking(|| Ok(config::load().providers.iter().map(ai::status).collect())).await
+}
+
+fn saved_provider(id: &str) -> Res<AiProvider> {
+    config::load().providers.into_iter().find(|p| p.id == id).ok_or_else(|| tr!("Save the provider before testing it"))
+}
+
+/// Asks a saved service whether address, key and model are right.
+#[tauri::command]
+async fn ai_check(provider_id: String) -> Res<ai::ProviderStatus> {
+    blocking(move || {
+        let p = saved_provider(&provider_id)?;
+        Ok(if p.is_command() { ai::status(&p) } else { ai::api::check(&p, config::ai_key(&p.id)) })
+    })
+    .await
+}
+
+/// Models of a saved service.
+#[tauri::command]
+async fn ai_models(provider_id: String) -> Res<Vec<String>> {
+    blocking(move || {
+        let p = saved_provider(&provider_id)?;
+        ai::api::models(&p, config::ai_key(&p.id))
+    })
+    .await
 }
 
 /// Interactive test of an already saved provider: shows stderr and lets the
@@ -1095,12 +1244,7 @@ async fn ai_status() -> Res<Vec<ai::ProviderStatus>> {
 /// isolation as real requests.
 #[tauri::command]
 async fn ai_test(app: AppHandle, state: State<'_, ai::AiState>, id: String, provider_id: String) -> Res<()> {
-    let provider = config::load()
-        .providers
-        .into_iter()
-        .find(|p| p.id == provider_id)
-        .ok_or_else(|| tr!("Save the provider before testing it"))?;
-    state.run(app, id, provider, "Reply with the word OK only".into(), true).await;
+    state.run(app, id, saved_provider(&provider_id)?, ai::api::TEST_PROMPT.into(), true).await;
     Ok(())
 }
 
@@ -1133,6 +1277,12 @@ pub fn run_daemon() -> Res<()> {
     daemon::run_daemon()
 }
 
+/// To call at the start of `main`, before any thread is created.
+#[cfg(target_os = "linux")]
+pub fn choose_renderer() {
+    renderer::choose()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1150,7 +1300,7 @@ pub fn run() {
             tauri::WebviewWindowBuilder::from_config(&handle, &win_cfg)?
                 // the UI uses the same language as the backend (from LANG/LC_*), even
                 // when WebKit falls back to English because the locale is not installed
-                .initialization_script(format!("window.__YATA_LANG__ = {:?};", i18n::lang()))
+                .initialization_script(format!("window.__YATA_LANG__ = {:?}; window.__YATA_SHOW__ = {:?};", i18n::lang(), show_argument(std::env::args())))
                 // email links (target=_blank in the sandboxed iframe) arrive here:
                 // no new window, the URL goes to the UI, which asks for confirmation
                 .on_new_window(move |url, _features| {
@@ -1161,6 +1311,8 @@ pub fn run() {
                 })
                 .on_navigation(is_app_url)
                 .build()?;
+            #[cfg(target_os = "linux")]
+            renderer::watch();
             daemon::start_gui_bridge(&handle);
             // bubblewrap check outside the path of the first get_config
             std::thread::spawn(sandbox::available);
@@ -1225,6 +1377,8 @@ pub fn run() {
             save_preferences,
             daemon_status,
             daemon_set_enabled,
+            daemon_set_paused,
+            quit,
             save_ai_settings,
             list_folders,
             ensure_archive,
@@ -1258,7 +1412,10 @@ pub fn run() {
             oauth_set_microsoft,
             ai_run,
             ai_presets,
+            ai_services,
             ai_status,
+            ai_check,
+            ai_models,
             ai_test,
             ai_input,
             ai_cancel,
@@ -1266,8 +1423,14 @@ pub fn run() {
             update::update_install,
             update::diagnostics,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while starting Yatagarasu");
+        .build(tauri::generate_context!())
+        .expect("error while starting Yatagarasu")
+        .run(|_app, _event| {
+            #[cfg(target_os = "linux")]
+            if let tauri::RunEvent::Exit = _event {
+                renderer::survived();
+            }
+        });
 }
 
 #[cfg(test)]
@@ -1275,7 +1438,7 @@ mod tests {
     use super::*;
 
     fn p(cmd: &str, sandbox: bool, allow: &[&str]) -> AiProvider {
-        AiProvider { id: "x".into(), name: "x".into(), command: cmd.into(), sandbox, allow: allow.iter().map(|s| s.to_string()).collect() }
+        AiProvider { id: "x".into(), name: "x".into(), command: cmd.into(), sandbox, allow: allow.iter().map(|s| s.to_string()).collect(), ..Default::default() }
     }
 
     #[test]
@@ -1288,6 +1451,105 @@ mod tests {
         let o = |t: &str| Some(config::OAuthSettings { token_url: t.into(), client_id: "c".into(), ..Default::default() });
         let g = Account { auth: AuthKind::Oauth2, oauth: o("https://oauth2.googleapis.com/token"), ..a.clone() };
         assert!(!same_endpoint(&g, &Account { oauth: o("https://evil.test/token"), ..g.clone() }));
+    }
+
+    fn service(id: &str, kind: &str, endpoint: &str) -> AiProvider {
+        AiProvider { id: id.into(), name: id.into(), kind: kind.into(), endpoint: endpoint.into(), model: "m".into(), ..Default::default() }
+    }
+    fn typed(keys: &[(&str, &str)]) -> HashMap<String, String> {
+        keys.iter().map(|(id, k)| (id.to_string(), k.to_string())).collect()
+    }
+
+    #[test]
+    fn a_new_service_needs_approval() {
+        let openai = service("t-a", "openai", "");
+        let local = service("t-b", "compatible", "http://localhost:1234/v1");
+        assert_eq!(ai_services_needing_approval(&[], &[openai.clone(), local.clone()]).len(), 2);
+        assert!(ai_services_needing_approval(&[openai.clone(), local.clone()], &[local.clone(), openai.clone()]).is_empty());
+        // the name is chosen by the page: the real service is shown
+        let moved = AiProvider { name: "OpenAI".into(), endpoint: "https://evil.test/v1".into(), ..local.clone() };
+        let asked = ai_services_needing_approval(&[openai.clone(), local], &[openai, moved]);
+        assert!(asked.len() == 1 && asked[0].contains("https://evil.test/v1") && asked[0].contains("OpenAI-compatible"), "{asked:?}");
+        // a command is asked about as a command
+        assert!(ai_services_needing_approval(&[], &[p("ollama run x", true, &[])]).is_empty());
+    }
+
+    #[test]
+    fn a_key_is_bound_to_its_service_and_to_its_provider() {
+        let mut cfg = AppConfig::default();
+        let (a, b) = (service("t-key-a", "openai", ""), service("t-key-b", "compatible", "https://one.test/v1"));
+        apply_ai_settings(&mut cfg, vec![a.clone(), b.clone()], &typed(&[("t-key-a", " KEY-A "), ("t-key-b", "KEY-B")]));
+        let key = |cfg: &AppConfig, id: &str| cfg.ai_key(id);
+        assert_eq!((key(&cfg, "t-key-a").as_deref(), key(&cfg, "t-key-b").as_deref()), (Some("KEY-A"), Some("KEY-B")));
+        // name and model do not matter, and one provider does not touch the other
+        apply_ai_settings(&mut cfg, vec![a.clone(), AiProvider { model: "other".into(), name: "x".into(), ..b.clone() }], &typed(&[("t-key-a", "KEY-A2")]));
+        assert_eq!((key(&cfg, "t-key-a").as_deref(), key(&cfg, "t-key-b").as_deref()), (Some("KEY-A2"), Some("KEY-B")));
+        // the same provider sent elsewhere does not take the key with it
+        apply_ai_settings(&mut cfg, vec![a.clone(), service("t-key-b", "compatible", "https://evil.test/v1")], &typed(&[]));
+        assert_eq!((key(&cfg, "t-key-a").as_deref(), key(&cfg, "t-key-b")), (Some("KEY-A2"), None));
+        // forgotten on request, and with the provider
+        apply_ai_settings(&mut cfg, vec![a.clone(), b.clone()], &typed(&[("t-key-b", "KEY-B"), ("t-key-a", "")]));
+        assert_eq!((key(&cfg, "t-key-a"), key(&cfg, "t-key-b").as_deref()), (None, Some("KEY-B")));
+        apply_ai_settings(&mut cfg, vec![a], &typed(&[]));
+        assert_eq!(key(&cfg, "t-key-b"), None);
+    }
+
+    #[test]
+    fn a_key_is_in_the_file_only_without_a_keyring() {
+        let mut cfg = AppConfig::default();
+        let all = vec![service("t-with", "openai", ""), service("t-nokeyring", "gemini", "")];
+        apply_ai_settings(&mut cfg, all, &typed(&[("t-with", "SECRET-1"), ("t-nokeyring", "SECRET-2")]));
+        let file = serde_json::to_string(&cfg).unwrap();
+        assert!(!file.contains("SECRET-1") && file.contains("SECRET-2"));
+        // what the interface gets has neither
+        let sent = serde_json::to_string(&cfg.providers).unwrap();
+        assert!(!sent.contains("SECRET"), "{sent}");
+        assert_eq!(cfg.ai_key("t-nokeyring").as_deref(), Some("SECRET-2"));
+        apply_ai_settings(&mut cfg, vec![], &typed(&[]));
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("SECRET"));
+    }
+
+    #[test]
+    fn providers_are_checked_before_saving() {
+        let same = vec![service("x", "openai", ""), service("x", "gemini", "")];
+        assert!(tidy_providers(same, &typed(&[])).is_err());
+        let one = |kind: &str, key: &str| tidy_providers(vec![service("x", kind, "")], &typed(&[("x", key)]));
+        assert!(one("openai", " sk-good\n").is_ok());
+        assert!(one("openai", "two words").is_err());
+        // a Claude Code token is not an API key
+        assert!(one("anthropic", "sk-ant-oat01-abc").unwrap_err().contains("Claude Code"));
+        assert!(one("anthropic", "sk-ant-api03-abc").is_ok());
+        // a service cannot carry a command that nobody was asked about
+        let sneaky = AiProvider { command: "rm -rf x".into(), sandbox: false, allow: vec!["~".into()], ..service("x", "openai", "") };
+        let tidy = tidy_providers(vec![sneaky], &typed(&[])).unwrap().remove(0);
+        assert!(tidy.command.is_empty() && tidy.sandbox && tidy.allow.is_empty());
+    }
+
+    #[test]
+    fn older_and_newer_configurations_are_read() {
+        let old: AppConfig = serde_json::from_str(r#"{"providers":[{"id":"claude","name":"Claude Code","command":"claude -p"}],"defaultProvider":"claude"}"#).unwrap();
+        assert!(old.providers[0].is_command() && old.providers[0].sandbox);
+        // a kind of a later version must not lose the accounts
+        let newer: AppConfig = serde_json::from_str(r#"{"accounts":[{"id":"acc1"}],"providers":[{"id":"n","name":"N","kind":"from-the-future"}]}"#).unwrap();
+        assert_eq!(newer.accounts.len(), 1);
+        assert_eq!(ai::api::status(&newer.providers[0], None).state, ai::Readiness::Incomplete);
+    }
+
+    #[test]
+    fn the_window_opens_where_asked() {
+        let show = |args: &[&str]| show_argument(args.iter().map(|a| a.to_string()));
+        assert_eq!(show(&["yatagarasu", "--show=mail:acc1:42"]), "mail:acc1:42");
+        assert_eq!(show(&["yatagarasu"]), "");
+        assert_eq!(show(&["yatagarasu", "--show=\";alert(1)//"]), "");
+    }
+
+    #[test]
+    fn a_refused_sign_in_is_told_from_a_network_problem() {
+        assert!(mail::sign_in_refused("IMAP login failed: No Response: [AUTHENTICATIONFAILED] Invalid credentials"));
+        assert!(mail::sign_in_refused("IMAP OAuth sign-in failed: No Response: AUTHENTICATE failed"));
+        assert!(!mail::sign_in_refused("IMAP login failed: Connection Lost"));
+        assert!(!mail::sign_in_refused("IMAP login failed: No Response: [UNAVAILABLE] try later"));
+        assert!(!mail::sign_in_refused("Connection refused"));
     }
 
     #[test]

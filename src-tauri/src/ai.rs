@@ -1,10 +1,16 @@
-//! Bridge to any AI CLI (local or remote).
+//! AI providers: the assistant gives a prompt and gets text back, whatever is behind.
 //!
-//! A provider is a command line. The prompt is written to stdin, or
+//! A provider is either a service reached with a key (`ai/api.rs`, one adapter
+//! for each in `ai/adapters.rs`) or a command line, local or remote (this file).
+//!
+//! For a command, the prompt is written to stdin, or
 //! substituted for the `{prompt}` placeholder if present. Output on stdout is
 //! forwarded to the UI in pieces through the `ai://chunk` and `ai://done` events.
 //! The command never goes through a shell: no interpolation or injection.
 //! On Linux it runs isolated with bubblewrap (see `sandbox.rs`).
+
+mod adapters;
+pub mod api;
 
 use crate::config::AiProvider;
 use serde::Serialize;
@@ -48,6 +54,40 @@ struct Done<'a> {
     id: &'a str,
     ok: bool,
     error: Option<String>,
+    /// technical text, for who wants to look into it
+    detail: Option<String>,
+}
+
+/// Why a provider did not answer, the same for all of them.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Reason {
+    /// the key was not accepted
+    Auth,
+    /// the address is not the one of an AI service
+    Endpoint,
+    Model,
+    /// no connection, or the service has a problem
+    Unreachable,
+    /// too many requests, or no credit
+    Limit,
+    /// this request only: too long, declined, cut
+    Rejected,
+    Other,
+}
+
+#[derive(Clone, Debug)]
+pub struct Failure {
+    pub reason: Reason,
+    /// for the user
+    pub message: String,
+    pub detail: Option<String>,
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self { reason: Reason::Other, message, detail: None }
+    }
 }
 
 const TIMEOUT: Duration = Duration::from_secs(600);
@@ -145,24 +185,32 @@ pub enum Readiness {
     Available,
     /// to put right in the settings: no command, or a folder that is not there
     Incomplete,
-    /// the settings are fine: the program or the isolation is missing
+    /// the settings are fine: the program or the isolation is missing, or the
+    /// service does not answer
     Unavailable,
+    /// a service not asked yet: `api::check` tells
+    Checking,
 }
 
 #[derive(Serialize)]
 pub struct ProviderStatus {
     pub id: String,
     pub state: Readiness,
+    /// for a service that does not work
+    pub reason: Option<Reason>,
     /// what is wrong, for the user (`None` if available)
     pub problem: Option<String>,
 }
 
 pub fn status(p: &AiProvider) -> ProviderStatus {
+    if !p.is_command() {
+        return api::status(p, crate::config::ai_key(&p.id));
+    }
     let (state, problem) = match check(p) {
         Ok(()) => (Readiness::Available, None),
         Err((state, problem)) => (state, Some(problem)),
     };
-    ProviderStatus { id: p.id.clone(), state, problem }
+    ProviderStatus { id: p.id.clone(), state, reason: None, problem }
 }
 
 /// The checks of `build_command_opts`, in the same order. Nothing is started
@@ -212,7 +260,7 @@ pub fn upgrade_legacy(providers: &mut [AiProvider]) -> bool {
 }
 
 pub fn provider_from(p: &Preset) -> AiProvider {
-    AiProvider { id: p.id.into(), name: p.name.into(), command: p.command.into(), sandbox: true, allow: vec![] }
+    AiProvider { id: p.id.into(), name: p.name.into(), command: p.command.into(), sandbox: true, ..Default::default() }
 }
 
 /// Provider of the first setup: Claude (without tools) if present, otherwise
@@ -490,7 +538,7 @@ async fn execute(
     prompt: &str,
     cancel: oneshot::Receiver<()>,
     interactive: Option<Interactive<'_>>,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let command_line = provider.command.as_str();
     let iso = if provider.sandbox { Isolation::Sandbox(&provider.allow) } else { Isolation::None };
     let (mut cmd, via_stdin, _workdir) = build_command_opts(command_line, prompt, iso, interactive.is_some())?;
@@ -599,18 +647,18 @@ async fn execute(
 
     let status = tokio::select! {
         r = reader => r?,
-        _ = cancel => return Err(tr!("Cancelled")),
-        _ = tokio::time::sleep(TIMEOUT) => return Err(tr!("Timed out (10 minutes)")),
+        _ = cancel => return Err(tr!("Cancelled").into()),
+        _ = tokio::time::sleep(TIMEOUT) => return Err(tr!("Timed out (10 minutes)").into()),
     };
 
     if !status.success() {
         let stderr = err_task.await.unwrap_or_default();
         let tail: String = stderr.trim().chars().rev().take(1500).collect::<Vec<_>>().into_iter().rev().collect();
-        return Err(tr!(
-            "The command exited with code {0}{1}",
-            status.code().map(|c| c.to_string()).unwrap_or("?".into()),
-            if tail.is_empty() { String::new() } else { format!(":\n{tail}") }
-        ));
+        return Err(Failure {
+            reason: Reason::Other,
+            message: tr!("{0} stopped with an error (code {1})", provider.name, status.code().map(|c| c.to_string()).unwrap_or("?".into())),
+            detail: (!tail.is_empty()).then_some(tail),
+        });
     }
     Ok(())
 }
@@ -624,11 +672,18 @@ impl AiState {
         let emit: Emit = std::sync::Arc::new(move |text, err| {
             let _ = app2.emit("ai://chunk", Chunk { id: &id2, text, err });
         });
-        let result = execute(emit, &provider, &prompt, rx, it).await;
+        let result = if provider.is_command() {
+            execute(emit, &provider, &prompt, rx, it).await
+        } else {
+            api::run(emit, &provider, crate::config::ai_key, &prompt, rx, TIMEOUT).await
+        };
         self.running.lock().unwrap().remove(&id);
         let _ = app.emit(
             "ai://done",
-            Done { id: &id, ok: result.is_ok(), error: result.err() },
+            match result {
+                Ok(()) => Done { id: &id, ok: true, error: None, detail: None },
+                Err(e) => Done { id: &id, ok: false, error: Some(e.message), detail: e.detail },
+            },
         );
     }
 
@@ -722,7 +777,7 @@ mod tests {
         .unwrap();
         // run through sh, never executed itself: executing a file just written
         // fails with "Text file busy" when another test forks meanwhile
-        let provider = AiProvider { id: "x".into(), name: "x".into(), command: format!("sh {}", script.display()), sandbox: false, allow: vec![] };
+        let provider = AiProvider { id: "x".into(), name: "x".into(), command: format!("sh {}", script.display()), sandbox: false, ..Default::default() };
         let started = std::time::Instant::now();
         let out = std::sync::Arc::new(Mutex::new(Vec::<(String, std::time::Duration)>::new()));
         let sink = out.clone();
@@ -753,7 +808,7 @@ mod tests {
             name: "x".into(),
             command: format!("sh {} {{prompt}}", script.display()),
             sandbox: false,
-            allow: vec![],
+            ..Default::default()
         };
         let state = AiState::default();
         let (tx, rx) = oneshot::channel();
@@ -791,7 +846,7 @@ mod tests {
     #[test]
     fn status_says_what_is_missing() {
         let of = |command: &str, sandbox: bool, allow: &[&str]| {
-            let s = status(&AiProvider { id: "x".into(), name: "x".into(), command: command.into(), sandbox, allow: allow.iter().map(|a| a.to_string()).collect() });
+            let s = status(&AiProvider { id: "x".into(), name: "x".into(), command: command.into(), sandbox, allow: allow.iter().map(|a| a.to_string()).collect(), ..Default::default() });
             (s.state, s.problem.unwrap_or_default())
         };
         assert_eq!(of("sh -c true", false, &[]), (Readiness::Available, String::new()));
@@ -823,7 +878,7 @@ mod tests {
             return;
         }
         for (command, allow) in [("sh -c true", vec![]), ("", vec![]), ("yata-no-such-program", vec![]), ("sh", vec!["/yata/no/such/folder".to_string()])] {
-            let p = AiProvider { id: "x".into(), name: "x".into(), command: command.into(), sandbox: true, allow };
+            let p = AiProvider { id: "x".into(), name: "x".into(), command: command.into(), sandbox: true, allow, ..Default::default() };
             let built = build_command(&p.command, "hi", Isolation::Sandbox(&p.allow));
             assert_eq!(status(&p).problem, built.err(), "{command}");
         }
@@ -859,9 +914,9 @@ mod tests {
     #[test]
     fn legacy_presets_stop_saving_sessions() {
         let mut v = vec![
-            AiProvider { id: "a".into(), name: "a".into(), command: r#"claude -p --tools "" --strict-mcp-config --disable-slash-commands"#.into(), sandbox: true, allow: vec![] },
-            AiProvider { id: "b".into(), name: "b".into(), command: "codex exec --skip-git-repo-check --sandbox read-only -".into(), sandbox: true, allow: vec![] },
-            AiProvider { id: "c".into(), name: "c".into(), command: "claude -p --model x".into(), sandbox: true, allow: vec![] },
+            AiProvider { id: "a".into(), name: "a".into(), command: r#"claude -p --tools "" --strict-mcp-config --disable-slash-commands"#.into(), sandbox: true, ..Default::default() },
+            AiProvider { id: "b".into(), name: "b".into(), command: "codex exec --skip-git-repo-check --sandbox read-only -".into(), sandbox: true, ..Default::default() },
+            AiProvider { id: "c".into(), name: "c".into(), command: "claude -p --model x".into(), sandbox: true, ..Default::default() },
         ];
         assert!(upgrade_legacy(&mut v));
         assert!(v[0].command.ends_with("--no-session-persistence"));

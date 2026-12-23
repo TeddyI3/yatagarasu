@@ -18,9 +18,10 @@ import { locale, t, tn } from "./i18n";
 import { isColor } from "./colors";
 import { inkOn } from "./ink";
 import { getMotion } from "./motion";
+import type { Target } from "./tray";
 import { parseSidebar, toggleFolded, toggleMini, withScope, SIDEBAR_KEY, type SidebarPrefs } from "./sidebar";
 import { nextZoom, parseZoom } from "./zoom";
-import { aiReport, type ProviderStatus } from "./aistate";
+import { aiReport, mergeStatus, type ProviderStatus } from "./aistate";
 
 export interface PendingLink {
   url: string;
@@ -375,7 +376,7 @@ class AppState {
   /** The next screenful of the open message (Space), or the one before. */
   scrollMessage(way: 1 | -1) {
     const s = document.querySelector<HTMLElement>(".reader .scroll");
-    s?.scrollBy({ top: way * (s.clientHeight - 60), behavior: getMotion() === "full" ? "smooth" : "auto" });
+    s?.scrollBy({ top: way * (s.clientHeight - 60), behavior: getMotion() === "smooth" ? "smooth" : "auto" });
   }
 
   /** Goes to the search field of the list (Ctrl+F), from anywhere. */
@@ -444,6 +445,33 @@ class AppState {
     if (!a) return;
     this.remoteSenders = on ? [...new Set([...this.remoteSenders, a])].sort() : this.remoteSenders.filter((x) => x !== a);
     localStorage.setItem("remoteSenders", JSON.stringify(this.remoteSenders));
+  }
+
+  /** Goes where the tray or a notification asks. */
+  async show(target: Target) {
+    if (target.to === "refresh") return this.refreshAll();
+    if (target.to === "settings") return void (this.settingsOpen = true);
+    if (target.to === "calendar") return this.setMode("calendar");
+    this.setMode("mail");
+    if (target.to === "compose") return this.compose();
+    if (target.to === "drafts") {
+      const withDrafts = () => this.accounts.find((a) => this.roleFolder(a.id, "drafts"))?.id;
+      const account = withDrafts() ?? (await this.starting.catch(() => {}), withDrafts()); // the first time the folders are not known yet
+      if (account) await this.openView({ kind: "folder", account, path: this.roleFolder(account, "drafts")!.path });
+      return;
+    }
+    const only = this.accounts.length === 1 ? this.accounts[0].id : null;
+    const inbox = (account: string) => this.roleFolder(account, "inbox")?.path ?? "INBOX";
+    const opened = this.openView(only ? { kind: "folder", account: only, path: inbox(only) } : { kind: "unified" });
+    // the message does not wait for its list
+    if (target.to === "mail" && this.accounts.some((a) => a.id === target.account)) await this.select({ account: target.account, folder: inbox(target.account), uid: target.uid });
+    await opened;
+  }
+
+  /** `daemon`: the background mail stops too (from the tray). */
+  async quit(daemon: boolean, writing: boolean) {
+    if (writing && !(await this.ask({ title: t("Quit Yatagarasu?"), text: t("What you are writing is still open, and could be lost."), ok: t("Quit"), danger: true }))) return;
+    await api.quit(daemon);
   }
 
   setMode(mode: "mail" | "calendar") {
@@ -518,7 +546,8 @@ class AppState {
   }
 
   /** A single call at startup: configuration, folders and first page from the cache. */
-  async init() {
+  /** `asked` runs as soon as the saved mail is there: what was clicked does not wait for the servers. */
+  async init(asked?: () => void) {
     const boot = await api.bootstrap(PAGE, UNIFIED_PAGE);
     this.config = boot.config;
     await this.migrateTriage();
@@ -530,8 +559,11 @@ class AppState {
     this.bootInbox = boot.inbox;
     this.bootChecked = true;
     if (this.accounts.length === 1) this.view = { kind: "folder", account: this.accounts[0].id, path: "INBOX" };
-    await this.refreshAll();
+    this.starting = this.refreshAll();
+    asked?.();
+    await this.starting;
   }
+  private starting: Promise<void> = Promise.resolve();
 
   /** Triage saved by earlier versions (localStorage) → SQLite, once. */
   private async migrateTriage() {
@@ -575,10 +607,20 @@ class AppState {
     if (this.aiStatus) this.checkAi();
   }
 
-  /** Looks again at what the AI providers can do (no program is run). */
+  private aiTurn = 0;
+  /** Looks again at what the AI providers can do: no program is run, a service is asked. */
   async checkAi() {
+    const turn = ++this.aiTurn;
     try {
-      this.aiStatus = await api.aiStatus();
+      const now = await api.aiStatus();
+      if (turn !== this.aiTurn) return;
+      this.aiStatus = mergeStatus(this.aiStatus, now);
+      await Promise.all(
+        now.filter((s) => s.state === "checking").map(async ({ id }) => {
+          const answer = await api.aiCheck(id);
+          if (turn === this.aiTurn) this.aiStatus = this.aiStatus!.map((s) => (s.id === id ? answer : s));
+        }),
+      );
     } catch (e) {
       this.logError(errorText(e));
     }
@@ -589,7 +631,7 @@ class AppState {
   }
   /** Whether AI requests can start now; asks the backend the first time. */
   async aiUsable(): Promise<boolean> {
-    if (!this.aiStatus) await this.checkAi();
+    if (!this.aiStatus || this.aiReport().state === "checking") await this.checkAi();
     const { state } = this.aiReport();
     return state === "available" || state === "checking";
   }

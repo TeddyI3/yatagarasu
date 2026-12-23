@@ -339,7 +339,11 @@ describe("the interface", { concurrency: WINDOWS * 2, skip }, () => {
     await openAssistant(b);
     await press(b, "Summarize", ".panel");
     await appears(b, ".panel .card .error");
-    assert.match(await text(b, ".panel .card"), /not logged in[\s\S]*press “Test”/);
+    // in words, and the text of the program only on request
+    assert.match(await text(b, ".panel .card"), /stopped with an error[\s\S]*press “Test”/);
+    assert.doesNotMatch(await text(b, ".panel .card"), /not logged in/);
+    await b.click(".panel .card summary");
+    await b.until(() => /not logged in/.test(document.querySelector(".panel .card").innerText));
     await press(b, "Try again", ".panel .card");
     await b.until(() => window.__calls.filter(([name]) => name === "ai_run").length === 2);
     await appears(b, ".panel .card .actions");
@@ -382,6 +386,111 @@ describe("the interface", { concurrency: WINDOWS * 2, skip }, () => {
     await press(b, "Summarize", ".panel");
     await appears(b, ".panel .card .text");
     assert.equal(await text(b, ".panel .only"), "Ollama");
+  });
+  // ---------- services with a key (issue #13) ----------
+  for (const [state, load, problem, buttons] of [
+    ["whose key is missing", "ai=service&key=none", /API key is missing/, ["Open the AI settings"]],
+    ["whose key is refused", "ai=service&key=bad", /did not accept the API key/, ["Open the AI settings", "Check again"]],
+    ["that cannot be reached", "ai=service&net=0", /Cannot reach/, ["Check again", "Open the AI settings"]],
+  ]) {
+    ui(`a service ${state}: said before any request`, "light", async (b) => {
+      await b.load(load);
+      await read()(b);
+      await openAssistant(b);
+      assert.match(await text(b, ".panel .problem"), problem);
+      assert.deepEqual(await b.js(() => [...document.querySelectorAll(".panel .setup button")].map((e) => e.innerText.trim())), buttons);
+      assert.equal(await there(b, ".panel textarea"), false);
+      assert.deepEqual(await calls(b, "ai_run"), []);
+    });
+  }
+  ui("a service that works answers without any program, and one back online is found", "dark", async (b) => {
+    await b.load("ai=service&cli=none&net=0");
+    await read()(b);
+    await openAssistant(b);
+    await b.js(() => void (window.__mock.online = true));
+    await press(b, "Check again", ".panel");
+    await appears(b, ".panel .chip");
+    await press(b, "Summarize", ".panel");
+    await appears(b, ".panel .card .actions");
+    assert.match(await text(b, ".panel .card .text"), /lunch on Thursday/);
+    assert.equal((await calls(b, "ai_run"))[0].providerId, "openai");
+  });
+  ui("another provider goes on with the same conversation", "light", async (b) => {
+    await b.load("ai=service");
+    await read()(b);
+    await openAssistant(b);
+    const question = async (q, n) => {
+      await fill(b, ".panel textarea", q);
+      await press(b, "Send", ".panel");
+      await b.until((k) => document.querySelectorAll(".panel .card .actions").length === k, n);
+    };
+    await question("When is it?", 1);
+    await b.js(() => {
+      const s = document.querySelector(".panel select");
+      s.value = "claude";
+      s.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await question("And where?", 2);
+    const asked = await calls(b, "ai_run");
+    assert.deepEqual(asked.map((c) => c.providerId), ["openai", "claude"]);
+    assert.match(asked[1].prompt, /Question: When is it\?\nAnswer: Mara asks/);
+  });
+  ui("a service is added: key, model, test, and the key is not shown again", "dark", async (b) => {
+    await b.load("ai=none&cli=none");
+    await settings(b, "Assistant");
+    await press(b, "Add provider", "[role=dialog]");
+    await press(b, "OpenAI", ".menu");
+    // only the fields it needs
+    assert.deepEqual(await b.js(() => [...document.querySelectorAll(".provider :is(input, select)")].map((e) => e.getAttribute("aria-label"))), ["Use OpenAI by default", "Name", "API key", "Model"]);
+    assert.equal(await b.js(() => [...document.querySelectorAll(".provider button")].find((e) => e.innerText.trim() === "Test").disabled), true);
+    await fill(b, ".provider input[type=password]", "sk-typed");
+    await press(b, "Load models", ".provider");
+    await appears(b, ".provider select");
+    await b.js(() => {
+      const s = document.querySelector(".provider select");
+      s.value = "gpt-mock";
+      s.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    assert.equal(await b.js(() => document.querySelector(".provider input[type=password]").value), "");
+    await press(b, "Test", ".provider");
+    await b.until(() => /It works/.test(document.querySelector(".provider .test")?.innerText ?? ""));
+    await b.until(() => document.querySelector(".provider .state").innerText === "Connected");
+    const saves = (await calls(b, "save_ai_settings")).map((c) => c.settings);
+    assert.deepEqual(saves.map((s) => s.keys), [{ openai: "sk-typed" }, {}]);
+    assert.ok(!JSON.stringify(saves[0].providers).includes("sk-typed"));
+    assert.equal(saves[1].providers[0].model, "gpt-mock");
+    // nothing left to save
+    await b.keys(KEY.esc);
+    await goes(b, "[role=dialog]");
+  });
+  ui("a key can be replaced, forgotten, and does not follow the provider to another address", "light", async (b) => {
+    await b.load("ai=service&key=bad");
+    await settings(b, "Assistant");
+    await b.until(() => document.querySelector(".provider .state").innerText === "Key not accepted");
+    await fill(b, ".provider input[type=password]", "sk-better");
+    assert.equal(await text(b, ".provider .state"), "Not saved yet");
+    await press(b, "Test", ".provider");
+    await b.until(() => document.querySelector(".provider .state").innerText === "Connected");
+    await press(b, "Forget key", ".provider");
+    await press(b, "Save", "[role=dialog] footer");
+    await goes(b, "[role=dialog]");
+    assert.deepEqual((await calls(b, "save_ai_settings")).map((c) => c.settings.keys), [{ openai: "sk-better" }, { openai: "" }]);
+    assert.deepEqual(await b.js(() => window.__mock.keys), {});
+    // the other provider was not touched
+    assert.deepEqual(await b.js(() => window.__mock.config.providers.map((p) => p.id)), ["openai", "claude"]);
+  });
+  ui("a compatible service asks for its address, and needs no key", "dark", async (b) => {
+    await b.load("ai=none&cli=none");
+    await settings(b, "Assistant");
+    await press(b, "Add provider", "[role=dialog]");
+    await press(b, "OpenAI-compatible", ".menu");
+    await fill(b, ".provider input[aria-label=Address]", "http://localhost:11434/v1");
+    await fill(b, ".provider input[aria-label=Model]", "gone");
+    await press(b, "Test", ".provider");
+    await b.until(() => document.querySelector(".provider .state").innerText === "Model not available");
+    await fill(b, ".provider input[aria-label=Model]", "local");
+    await press(b, "Test", ".provider");
+    await b.until(() => document.querySelector(".provider .state").innerText === "Connected");
   });
   ui("the settings tell the state of each provider, and ask before losing changes", "dark", async (b) => {
     await b.load("ai=missing");
@@ -990,6 +1099,50 @@ describe("the interface", { concurrency: WINDOWS * 2, skip }, () => {
     assert.equal(await there(b, ".toast .undo"), false);
   });
   // ---------- zoom ----------
+  ui("motion: smooth or reduced, applied at once and remembered", "dark", async (b) => {
+    const now = () => b.js(() => document.documentElement.dataset.motion);
+    const pressed = () => b.js(() => [...document.querySelectorAll('[aria-label="Motion & Animations"] button')].map((e) => [e.innerText, e.getAttribute("aria-pressed")]));
+    // how long the entrance of a window and the answer of a button last, in ms
+    const times = () => b.js(() => [getComputedStyle(document.querySelector(".sheet")).animationDuration, getComputedStyle(document.querySelector(".tb-btn")).transitionDuration.split(",")[0]].map((s) => parseFloat(s) * 1000));
+    await b.load();
+    assert.equal(await now(), "smooth");
+    await settings(b, "General");
+    assert.deepEqual(await pressed(), [["Smooth animations", "true"], ["Reduced motion", "false"]]);
+    assert.deepEqual(await times(), [200, 120]);
+    await press(b, "Reduced motion");
+    assert.equal(await now(), "reduced");
+    assert.deepEqual(await pressed(), [["Smooth animations", "false"], ["Reduced motion", "true"]]);
+    assert.ok((await times()).every((ms) => ms < 1));
+    // the choice is still there after a restart, and everything opens and closes as before
+    await b.load("reset=0");
+    assert.equal(await now(), "reduced");
+    await ctrl(b, "k");
+    await appears(b, ".palette");
+    await b.keys(KEY.esc);
+    await goes(b, ".palette");
+    await settings(b, "General");
+    await press(b, "Smooth animations");
+    assert.equal(await now(), "smooth");
+    assert.equal(await b.js(() => localStorage.getItem("motion")), null, "the system's own choice is not an exception");
+  });
+
+  ui("“macOS style” of earlier versions is now smooth", "light", async (b) => {
+    await b.load("ls.motion=full");
+    assert.equal(await b.js(() => document.documentElement.dataset.motion), "smooth");
+  });
+
+  ui("nothing blurred is drawn around a message as tall as its email", "dark", async (b) => {
+    await b.load("body=long");
+    await b.click(".list .item");
+    const { height, shadow } = await b.until(() => {
+      const card = document.querySelector(".card.open");
+      return card?.offsetHeight > 10000 && { height: card.offsetHeight, shadow: getComputedStyle(card).boxShadow };
+    });
+    // each shadow is "color x y blur spread": without the GPU the blur would be drawn again at every frame
+    const blurs = [...shadow.matchAll(/(-?[\d.]+)px (-?[\d.]+)px ([\d.]+)px (-?[\d.]+)px/g)].map((m) => Number(m[3]));
+    assert.ok(blurs.length > 0 && blurs.every((n) => n === 0), `${height} px, ${shadow}`);
+  });
+
   ui("Ctrl with +, - and 0: larger, smaller, as before, and it is remembered", "dark", async (b) => {
     const zoom = (z) => b.until((v) => window.__mock.zoom === v, z);
     await b.resize(1320, 840);
@@ -1070,6 +1223,77 @@ describe("the interface", { concurrency: WINDOWS * 2, skip }, () => {
       await b.settle();
       assert.deepEqual(await b.js(() => [...document.querySelectorAll(".cell")].filter((c) => c.scrollHeight > c.clientHeight + 1).map((c) => c.innerText)), [], `${height} px`);
     }
+  });
+
+  // ---------- asked from outside: the tray and the notifications ----------
+  const shown = (b, target) => b.js((t) => window.__emit("app://show", t), target);
+  ui("the tray opens the window where it says", "dark", async (b) => {
+    await b.load("accounts=2&show=calendar");
+    await b.until(() => document.querySelectorAll(".block").length > 2);
+    await shown(b, "inbox");
+    await b.until(() => document.querySelectorAll(".block").length === 0 && document.querySelector("[role=option]")?.checkVisibility());
+    await shown(b, "settings");
+    await appears(b, "[role=dialog]");
+    await b.keys(KEY.esc);
+    await goes(b, "[role=dialog]");
+    await shown(b, "compose");
+    await appears(b, "[role=dialog] .frow");
+  });
+  ui("a message being written stays when the tray asks for something else", "light", async (b) => {
+    await b.load("accounts=1");
+    await compose(b, "mara@example.test");
+    for (const t of ["settings", "calendar", "compose", "nonsense:1"]) await shown(b, t);
+    await b.settle();
+    assert.equal(await b.js(() => document.querySelectorAll("[role=dialog]").length), 1);
+    // quitting from the tray asks first, and stops the daemon only on a yes
+    await b.js(() => window.__emit("app://quit", null));
+    await b.until(() => document.body.innerText.includes("Quit Yatagarasu?"));
+    assert.deepEqual(await calls(b, "quit"), []);
+    await press(b, "Quit");
+    await b.until(() => window.__calls.some(([n]) => n === "quit"));
+    assert.deepEqual(await calls(b, "quit"), [{ daemon: true }]);
+  });
+  ui("a clicked notification opens its message at once, also when the servers do not answer", "dark", async (b) => {
+    for (const [accounts, more] of [[1, ""], [2, ""], [2, "&nocache=acc1"]]) {
+      await b.load(`accounts=${accounts}&show=mail:acc1:998&latency=60000${more}`);
+      await b.until(() => {
+        const wanted = window.__mock.box("acc1", "INBOX").find((m) => m.uid === 998).subject;
+        return document.querySelector(".reader h1.subject")?.innerText === wanted;
+      });
+      assert.deepEqual((await calls(b, "get_message")).map((a) => [a.account, a.uid]), [["acc1", 998]]);
+    }
+  });
+  ui("a message clicked while a window is open waits for it, and then opens", "light", async (b) => {
+    await b.load("accounts=2");
+    const got = () => b.js(() => window.__calls.some(([n, a]) => n === "get_message" && a.uid === 997));
+    await settings(b, "General");
+    await shown(b, "mail:acc2:997");
+    await b.settle();
+    assert.equal(await got(), false);
+    await b.keys(KEY.esc);
+    await b.until(() => window.__calls.some(([n, a]) => n === "get_message" && a.uid === 997 && a.account === "acc2"));
+  });
+  ui("Ctrl+Q closes the window and leaves the background mail; F5 checks", "dark", async (b) => {
+    await b.load("accounts=1");
+    const before = await b.js(() => window.__calls.length);
+    await b.keys(KEY.f5);
+    await b.until((n) => window.__calls.length > n, before);
+    await ctrl(b, "q");
+    await b.until(() => window.__calls.some(([n]) => n === "quit"));
+    assert.deepEqual(await calls(b, "quit"), [{ daemon: false }]);
+  });
+  ui("the settings say what the daemon is doing", "light", async (b) => {
+    const says = (words) => b.until((w) => document.querySelector("[role=dialog]")?.innerText.includes(w), words);
+    await b.load("accounts=1&daemon=paused");
+    await settings(b, "General");
+    await says("Paused");
+    await press(b, "Resume");
+    await says("system tray");
+    assert.deepEqual(await calls(b, "daemon_set_paused"), [{ paused: false }]);
+    await b.load("accounts=1&daemon=error&tray=0");
+    await settings(b, "General");
+    await says("Not connected: Studio");
+    await says("AppIndicator and KStatusNotifierItem Support");
   });
 });
 

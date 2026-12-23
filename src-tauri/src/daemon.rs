@@ -14,7 +14,10 @@
 //!   its local watchers.
 //! - Clicking a system notification triggers `org.freedesktop.Notifications`
 //!   `ActionInvoked`, which activates the open GUI window via
-//!   `com.yatagarasu.App.Activate()` or launches Yatagarasu if closed.
+//!   `com.yatagarasu.App.Show()` or launches Yatagarasu if closed, on the message.
+//! - The daemon shows an icon in the system tray (tray.rs), with a menu to open
+//!   the window somewhere, check for mail, pause, resume, restart and quit. Its
+//!   state is computed here, from the watchers, and nowhere else.
 //! - Listening to `org.freedesktop.login1.Manager.PrepareForSleep` on the
 //!   system bus immediately reconnects IMAP IDLE after laptop resume.
 
@@ -32,6 +35,17 @@ pub struct DaemonStatus {
     pub enabled: bool,
     /// `com.yatagarasu.Daemon` is currently running on the session bus.
     pub running: bool,
+    /// What the daemon says of itself: `"starting"` | `"running"` | `"paused"` | `"error"`; `"stopped"` without one.
+    pub state: String,
+    /// The same in words, with the accounts that are not connected.
+    pub detail: String,
+    /// This desktop has a tray for the icon.
+    pub tray: bool,
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unsupported() -> DaemonStatus {
+    DaemonStatus { backend: "unsupported", enabled: false, running: false, state: "stopped".into(), detail: String::new(), tray: false }
 }
 
 #[derive(Serialize, Clone)]
@@ -50,17 +64,11 @@ struct HealthPayload {
 /// Sink used when the GUI runs its own local IDLE watchers (no daemon active).
 pub struct TauriSink {
     app: AppHandle,
-    #[cfg(target_os = "linux")]
-    notified: Arc<std::sync::Mutex<std::collections::VecDeque<u32>>>,
 }
 
 impl TauriSink {
     pub fn new(app: AppHandle) -> Self {
-        Self {
-            app,
-            #[cfg(target_os = "linux")]
-            notified: linux::local_notified(),
-        }
+        Self { app }
     }
 }
 
@@ -71,13 +79,6 @@ impl Sink for TauriSink {
 
     fn health(&self, account: &str, ok: bool) {
         let _ = self.app.emit("mail://idle", HealthPayload { account: account.to_string(), ok });
-    }
-
-    fn notified(&self, id: u32) {
-        #[cfg(target_os = "linux")]
-        linux::remember_notification(&self.notified, id);
-        #[cfg(not(target_os = "linux"))]
-        let _ = id;
     }
 }
 
@@ -152,7 +153,7 @@ pub fn status() -> DaemonStatus {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        DaemonStatus { backend: "unsupported", enabled: false, running: false }
+        unsupported()
     }
 }
 
@@ -166,6 +167,25 @@ pub fn set_enabled(enabled: bool) -> Result<DaemonStatus, String> {
         let _ = enabled;
         Err(tr!("The background mail daemon is available on Linux only."))
     }
+}
+
+/// Pauses or resumes the running daemon.
+pub fn set_paused(paused: bool) -> Result<DaemonStatus, String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::set_paused(paused)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = paused;
+        Err(tr!("The background mail daemon is available on Linux only."))
+    }
+}
+
+/// Stops the running daemon until the next login, or until the window opens again.
+pub fn quit() {
+    #[cfg(target_os = "linux")]
+    linux::quit();
 }
 
 /// After an in-app package update, refreshes the enabled background daemon so
@@ -185,7 +205,7 @@ pub fn diagnostic_line() -> String {
         b => format!(
             "Background mail daemon: {} ({b}), {}",
             if st.enabled { "enabled" } else { "disabled" },
-            if st.running { "running" } else { "stopped" }
+            if st.running { format!("{}, tray: {}", st.state, if st.tray { "yes" } else { "no" }) } else { "stopped".into() }
         ),
     }
 }
@@ -193,7 +213,7 @@ pub fn diagnostic_line() -> String {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{ChangedPayload, DaemonStatus, HealthPayload, tauri_sink};
-    use crate::{config, desktop, idle, oauth};
+    use crate::{config, desktop, idle, notify, oauth, tray};
     use dbus::{
         blocking::{
             stdintf::org_freedesktop_dbus::RequestNameReply,
@@ -204,7 +224,6 @@ mod linux {
         Message,
     };
     use std::{
-        collections::VecDeque,
         ffi::{c_int, c_short, c_ulong, c_void},
         fs,
         io::{Read, Write},
@@ -217,7 +236,7 @@ mod linux {
         process::{Command, Stdio},
         sync::{
             atomic::{AtomicBool, AtomicI32, Ordering},
-            mpsc, Arc, Mutex, OnceLock,
+            mpsc, Arc, Mutex,
         },
         time::{Duration, Instant},
     };
@@ -234,7 +253,6 @@ mod linux {
     pub const SERVICE_NAME: &str = "yatagarasu-mail.service";
     pub const AUTOSTART_NAME: &str = "yatagarasu-daemon.desktop";
 
-    const MAX_TRACKED_NOTIFICATIONS: usize = 64;
     const DBUS_CALL_TIMEOUT: Duration = Duration::from_secs(3);
 
     // POSIX signal numbers (identical across Linux architectures)
@@ -275,39 +293,140 @@ mod linux {
         }
     }
 
-    pub fn local_notified() -> Arc<Mutex<VecDeque<u32>>> {
-        static IDS: OnceLock<Arc<Mutex<VecDeque<u32>>>> = OnceLock::new();
-        IDS.get_or_init(Default::default).clone()
-    }
-
-    pub fn remember_notification(ids: &Mutex<VecDeque<u32>>, id: u32) {
-        let mut q = ids.lock().unwrap_or_else(|p| p.into_inner());
-        if q.contains(&id) {
-            return;
-        }
-        if q.len() >= MAX_TRACKED_NOTIFICATIONS {
-            q.pop_front();
-        }
-        q.push_back(id);
-    }
-
-    fn take_notification(ids: &Mutex<VecDeque<u32>>, id: u32) -> bool {
-        let mut q = ids.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(i) = q.iter().position(|&x| x == id) {
-            q.remove(i);
-            true
-        } else {
-            false
-        }
-    }
-
     // ---------- Daemon process (`yatagarasu --daemon`) ----------
 
     enum DaemonEvent {
         Changed(String),
         Health(String, bool),
-        Notified(u32),
+        /// the computer woke up
         Resume,
+        /// chosen in the tray, or asked on D-Bus
+        Do(tray::Action, String),
+        /// nothing to do but look at the state again
+        Tick,
+        Stop,
+    }
+
+    /// A check asked by the user, who is waiting to know how it went.
+    struct Check {
+        waiting: Vec<String>,
+        news: bool,
+        failed: Vec<String>,
+        until: Instant,
+    }
+
+    /// What the daemon does, in one place: the icon, the menu and D-Bus only ask.
+    struct Service {
+        watchers: Arc<idle::Watchers>,
+        sink: Arc<dyn idle::Sink>,
+        paused: bool,
+        check: Option<Check>,
+    }
+
+    fn lock(service: &Mutex<Service>) -> std::sync::MutexGuard<'_, Service> {
+        service.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// how long a check may take before the accounts that did not answer count as failed
+    const CHECK_TIMEOUT: Duration = Duration::from_secs(45);
+
+    fn account_names() -> Vec<(String, String)> {
+        config::load().accounts.into_iter().map(|a| (a.id, if a.name.trim().is_empty() { a.email } else { a.name })).collect()
+    }
+
+    impl Service {
+        fn status(&self) -> tray::Status {
+            tray::Status::of(self.paused, self.check.is_some(), &account_names(), &self.watchers.health_snapshot())
+        }
+
+        /// The configuration on disk changed.
+        fn reload(&self) {
+            config::reload();
+            oauth::reload_clients();
+            if !self.paused {
+                self.watchers.sync(self.sink.clone());
+            }
+        }
+
+        fn restart_account(&self, id: &str) {
+            config::reload();
+            oauth::reload_clients();
+            oauth::invalidate(id);
+            if !self.paused {
+                self.watchers.restart(self.sink.clone(), id);
+            }
+        }
+
+        /// Returns the accounts nobody watches from now on.
+        fn pause(&mut self) -> Vec<String> {
+            self.paused = true;
+            self.check = None;
+            self.watchers.stop_all();
+            account_names().into_iter().map(|(id, _)| id).collect()
+        }
+
+        fn resume(&mut self) {
+            if std::mem::take(&mut self.paused) {
+                self.reload();
+            }
+        }
+
+        /// Everything again from the start, in the same process: no moment
+        /// without the icon, and systemd does not take it for a crash.
+        fn restart(&mut self) {
+            self.watchers.stop_all();
+            self.check = None;
+            self.paused = false;
+            self.reload();
+        }
+
+        fn check(&mut self) {
+            if self.paused || self.check.is_some() {
+                return;
+            }
+            let waiting: Vec<String> = account_names().into_iter().map(|(id, _)| id).collect();
+            if !waiting.is_empty() {
+                self.check = Some(Check { waiting, news: false, failed: vec![], until: Instant::now() + CHECK_TIMEOUT });
+                self.watchers.reconnect_all();
+            }
+        }
+
+        /// An account answered (`Some`), or time passed (`None`): says how the check went, once it is over.
+        fn checked(&mut self, answer: Option<(&str, bool)>) {
+            let Some(c) = self.check.as_mut() else { return };
+            if let Some((id, ok)) = answer
+                && let Some(i) = c.waiting.iter().position(|x| x == id)
+            {
+                let id = c.waiting.remove(i);
+                if !ok {
+                    c.failed.push(id);
+                }
+            }
+            if Instant::now() >= c.until {
+                c.failed.append(&mut c.waiting);
+            }
+            if !c.waiting.is_empty() {
+                return;
+            }
+            let Some(c) = self.check.take() else { return };
+            let failed: Vec<String> = account_names().into_iter().filter(|(id, _)| c.failed.contains(id)).map(|(_, name)| name).collect();
+            // asked for by the user: answered also with the notifications off
+            let (title, target) = if !failed.is_empty() {
+                (tr!("Could not check for new mail"), "settings")
+            } else if !c.news {
+                (tr!("No new messages"), "inbox")
+            } else if !config::load().notifications {
+                (tr!("There is new mail"), "inbox")
+            } else {
+                return; // the new messages have their own notifications
+            };
+            notify::send(&title, &failed.join(", "), target);
+        }
+
+        /// How long the main loop may sleep, in milliseconds; -1: until something happens.
+        fn patience(&self) -> c_int {
+            self.check.as_ref().map_or(-1, |c| c.until.saturating_duration_since(Instant::now()).as_millis() as c_int + 1)
+        }
     }
 
     struct WakeSender {
@@ -335,10 +454,6 @@ mod linux {
 
         fn health(&self, account: &str, ok: bool) {
             self.events.push(DaemonEvent::Health(account.to_string(), ok));
-        }
-
-        fn notified(&self, id: u32) {
-            self.events.push(DaemonEvent::Notified(id));
         }
     }
 
@@ -370,14 +485,13 @@ mod linux {
         let (ev_tx, ev_rx) = mpsc::channel::<DaemonEvent>();
         let events = Arc::new(WakeSender { tx: ev_tx, wake: Mutex::new(wake_wr) });
         let sink: Arc<dyn idle::Sink> = Arc::new(DaemonSink { events: events.clone() });
-        let watchers = Arc::new(idle::Watchers::default());
-        let notified_ids: Arc<Mutex<VecDeque<u32>>> = Arc::default();
+        let service = Arc::new(Mutex::new(Service { watchers: Arc::default(), sink, paused: false, check: None }));
         let quit = Arc::new(AtomicBool::new(false));
 
         // D-Bus methods exposed on /com/yatagarasu/Daemon
         {
-            let watchers = watchers.clone();
-            let sink = sink.clone();
+            let service = service.clone();
+            let events = events.clone();
             let quit = quit.clone();
             let rule = MatchRule::new_method_call()
                 .with_path(DAEMON_PATH)
@@ -388,24 +502,31 @@ mod linux {
                     let member = msg.member().map(|m| m.to_string()).unwrap_or_default();
                     let reply = match member.as_str() {
                         "Reload" => {
-                            config::reload();
-                            oauth::reload_clients();
-                            watchers.sync(sink.clone());
+                            lock(&service).reload();
+                            events.push(DaemonEvent::Tick);
                             msg.method_return()
                         }
                         "Restart" => match msg.read1::<String>() {
                             Ok(id) if !id.is_empty() => {
-                                config::reload();
-                                oauth::reload_clients();
-                                oauth::invalidate(&id);
-                                watchers.restart(sink.clone(), &id);
+                                lock(&service).restart_account(&id);
+                                events.push(DaemonEvent::Tick);
                                 msg.method_return()
                             }
                             _ => msg.error(&"org.freedesktop.DBus.Error.InvalidArgs".into(), c"Missing account id"),
                         },
                         "Status" => {
-                            let snap = watchers.health_snapshot();
+                            let snap = lock(&service).watchers.health_snapshot();
                             msg.method_return().append1(snap)
+                        }
+                        "State" => {
+                            let status = lock(&service).status();
+                            msg.method_return().append2(status.state.id(), status.text())
+                        }
+                        // the choices of the tray, for the settings of the window
+                        "Pause" | "Resume" => {
+                            let action = if member == "Pause" { tray::Action::Pause } else { tray::Action::Resume };
+                            events.push(DaemonEvent::Do(action, String::new()));
+                            msg.method_return()
                         }
                         "Quit" => {
                             quit.store(true, Ordering::SeqCst);
@@ -419,36 +540,28 @@ mod linux {
             );
         }
 
-        // Clickable notifications: ActionInvoked / NotificationClosed
-        {
-            let ids = notified_ids.clone();
-            let rule = MatchRule::new_signal("org.freedesktop.Notifications", "ActionInvoked")
-                .with_sender("org.freedesktop.Notifications");
-            let _ = conn.add_match(rule, move |(id, action): (u32, String), _: &Connection, _: &Message| {
-                if action == "default" && take_notification(&ids, id) {
-                    std::thread::spawn(activate_or_launch);
-                }
-                true
-            });
-        }
-        {
-            let ids = notified_ids.clone();
-            let rule = MatchRule::new_signal("org.freedesktop.Notifications", "NotificationClosed")
-                .with_sender("org.freedesktop.Notifications");
-            let _ = conn.add_match(rule, move |(id, _reason): (u32, u32), _: &Connection, _: &Message| {
-                take_notification(&ids, id);
-                true
-            });
-        }
+        // Clickable notifications
+        notify::on_click(|target, token| open_window(&target, &token));
 
         // Wake from suspend (`org.freedesktop.login1.Manager.PrepareForSleep`)
         let sleep_stop = spawn_sleep_watcher(events.clone());
 
         // Start IDLE watchers for all configured accounts
-        config::reload();
-        watchers.sync(sink.clone());
+        lock(&service).reload();
+
+        // The icon in the tray. Its choices are events like the others.
+        let icon = {
+            let events = events.clone();
+            tray::Tray::start(&conn, lock(&service).status(), move |action, token| events.push(DaemonEvent::Do(action, token)))
+        };
+        if !tray::available(&conn) {
+            eprintln!("{}", tr!("This desktop has no system tray: the icon will appear if one starts."));
+        }
 
         // Zero-wakeup main loop: sleeps in kernel poll() until D-Bus or wakeup pipe fires.
+        let signal = |name: &'static str| Message::signal(&DAEMON_PATH.into(), &DAEMON_IFACE.into(), &name.into());
+        let mut shown = lock(&service).status();
+        icon.update(&conn, shown.clone());
         let mut buf = [0u8; 64];
         while !quit.load(Ordering::SeqCst) {
             while conn.process(Duration::ZERO).unwrap_or(false) {
@@ -473,7 +586,7 @@ mod linux {
                 PollFd { fd: w.fd, events: dbus_events, revents: 0 },
                 PollFd { fd: wake_rd.as_raw_fd(), events: POLLIN, revents: 0 },
             ];
-            let rc = unsafe { poll(fds.as_mut_ptr(), 2, -1) };
+            let rc = unsafe { poll(fds.as_mut_ptr(), 2, lock(&service).patience()) };
             if rc < 0 {
                 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                     continue;
@@ -500,35 +613,76 @@ mod linux {
                     }
                 }
                 if do_reload && !quit.load(Ordering::SeqCst) {
-                    config::reload();
-                    oauth::reload_clients();
-                    watchers.sync(sink.clone());
+                    lock(&service).reload();
                 }
                 for ev in ev_rx.try_iter() {
                     match ev {
                         DaemonEvent::Changed(account) => {
+                            if let Some(c) = lock(&service).check.as_mut() {
+                                c.news = true;
+                            }
                             let msg = Message::signal(&DAEMON_PATH.into(), &DAEMON_IFACE.into(), &"MailChanged".into())
                                 .append1(account);
                             let _ = conn.send(msg);
                         }
                         DaemonEvent::Health(account, ok) => {
+                            lock(&service).checked(Some((&account, ok)));
                             let msg = Message::signal(&DAEMON_PATH.into(), &DAEMON_IFACE.into(), &"IdleHealth".into())
                                 .append2(account, ok);
                             let _ = conn.send(msg);
                         }
-                        DaemonEvent::Notified(id) => remember_notification(&notified_ids, id),
-                        DaemonEvent::Resume => watchers.reconnect_all(),
+                        DaemonEvent::Resume => lock(&service).watchers.reconnect_all(),
+                        DaemonEvent::Tick => {}
+                        DaemonEvent::Do(action, token) => match action {
+                            tray::Action::Show(target) => {
+                                std::thread::spawn(move || open_window(target, &token));
+                            }
+                            tray::Action::Check => {
+                                lock(&service).check();
+                                // an open window looks at its other folders too
+                                std::thread::spawn(|| call_app("Refresh", ()));
+                            }
+                            tray::Action::Pause => {
+                                for account in lock(&service).pause() {
+                                    let _ = conn.send(signal("IdleHealth").append2(account, false));
+                                }
+                            }
+                            tray::Action::Resume => lock(&service).resume(),
+                            tray::Action::Restart => lock(&service).restart(),
+                            tray::Action::Quit => {
+                                let events = events.clone();
+                                std::thread::spawn(move || {
+                                    // an open window closes first: it may have a message being written, and it
+                                    // stops the daemon itself once it may
+                                    if !call_app("Quit", (token,)) {
+                                        events.push(DaemonEvent::Stop);
+                                    }
+                                });
+                            }
+                        },
+                        DaemonEvent::Stop => quit.store(true, Ordering::SeqCst),
                     }
                 }
-                conn.channel().flush();
             }
+            lock(&service).checked(None);
+            let status = lock(&service).status();
+            if status != shown {
+                icon.update(&conn, status.clone());
+                let _ = conn.send(signal("StateChanged").append1(status.state.id()));
+                shown = status;
+            }
+            conn.channel().flush();
         }
+
+        // on purpose: an open window does not take it for a crash
+        let _ = conn.send(signal("Stopping"));
+        icon.stop(&conn);
 
         SIGNAL_WAKE_FD.store(-1, Ordering::SeqCst);
         if let Some(mut stop_wr) = sleep_stop {
             let _ = stop_wr.write_all(b"Q");
         }
-        watchers.stop_all();
+        lock(&service).watchers.stop_all();
         conn.channel().flush();
         let _ = conn.release_name(DAEMON_BUS_NAME);
         Ok(())
@@ -595,15 +749,30 @@ mod linux {
         Some(stop_wr)
     }
 
-    /// Focuses an open Yatagarasu GUI window over D-Bus, or launches the app if
-    /// no window is open.
-    fn activate_or_launch() {
-        let activated = Connection::new_session().ok().is_some_and(|c| {
+    /// Asks something to the open window; false if there is none.
+    fn call_app<A: dbus::arg::AppendAll>(method: &str, args: A) -> bool {
+        Connection::new_session().ok().is_some_and(|c| {
             let proxy = c.with_proxy(APP_BUS_NAME, APP_PATH, DBUS_CALL_TIMEOUT);
-            proxy.method_call::<(), _, _, _>(APP_IFACE, "Activate", ()).is_ok()
-        });
-        if !activated {
-            let _ = desktop::launch_app();
+            proxy.method_call::<(), _, _, _>(APP_IFACE, method, args).is_ok()
+        })
+    }
+
+    /// Brings the open window to the front and shows `target` in it, or opens one.
+    fn open_window(target: &str, token: &str) {
+        // one at a time: two quick clicks must not open two windows
+        static OPENING: Mutex<()> = Mutex::new(());
+        let _one = OPENING.lock().unwrap_or_else(|p| p.into_inner());
+        if call_app("Show", (target, token)) {
+            return;
+        }
+        if let Err(e) = desktop::launch_app(target, token) {
+            notify::send("Yatagarasu", &e, "");
+            return;
+        }
+        let Ok(c) = Connection::new_session() else { return };
+        let until = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < until && !name_has_owner(&c, APP_BUS_NAME) {
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 
@@ -628,11 +797,30 @@ mod linux {
                     conn.start_receive(
                         rule,
                         Box::new(move |msg: Message, c: &Connection| {
-                            let reply = if msg.member().as_deref() == Some("Activate") {
-                                focus_main_window(&app);
-                                msg.method_return()
-                            } else {
-                                msg.error(&"org.freedesktop.DBus.Error.UnknownMethod".into(), c"Unknown method")
+                            let member = msg.member().map(|m| m.to_string()).unwrap_or_default();
+                            let reply = match member.as_str() {
+                                // from the tray and the notifications of the daemon
+                                "Show" => {
+                                    let (target, token) = msg.get2::<String, String>();
+                                    show(&app, &target.unwrap_or_default(), token.unwrap_or_default());
+                                    msg.method_return()
+                                }
+                                // from a daemon of an earlier version
+                                "Activate" => {
+                                    show(&app, "", String::new());
+                                    msg.method_return()
+                                }
+                                "Refresh" => {
+                                    let _ = app.emit("app://show", "refresh");
+                                    msg.method_return()
+                                }
+                                // the page answers: something may be being written there
+                                "Quit" => {
+                                    focus_main_window(&app, msg.get1::<String>().unwrap_or_default());
+                                    let _ = app.emit("app://quit", ());
+                                    msg.method_return()
+                                }
+                                _ => msg.error(&"org.freedesktop.DBus.Error.UnknownMethod".into(), c"Unknown method"),
                             };
                             let _ = c.send(reply);
                             true
@@ -662,27 +850,36 @@ mod linux {
                     });
                 }
 
-                // Clickable notifications sent directly by the GUI when the daemon is off.
+                // What the daemon is doing now, for the settings; and whether it is leaving on purpose.
+                let leaving = Arc::new(AtomicBool::new(false));
                 {
                     let app = app.clone();
-                    let ids = local_notified();
-                    let rule = MatchRule::new_signal("org.freedesktop.Notifications", "ActionInvoked")
-                        .with_sender("org.freedesktop.Notifications");
-                    let _ = conn.add_match(rule, move |(id, action): (u32, String), _: &Connection, _: &Message| {
-                        if action == "default" && take_notification(&ids, id) {
-                            focus_main_window(&app);
-                        }
+                    let rule = MatchRule::new_signal(DAEMON_IFACE, "StateChanged")
+                        .with_sender(DAEMON_BUS_NAME)
+                        .with_path(DAEMON_PATH);
+                    let _ = conn.add_match(rule, move |_: (String,), _: &Connection, _: &Message| {
+                        let app = app.clone();
+                        std::thread::spawn(move || {
+                            let _ = app.emit("daemon://status", status());
+                        });
                         true
                     });
                 }
                 {
-                    let ids = local_notified();
-                    let rule = MatchRule::new_signal("org.freedesktop.Notifications", "NotificationClosed")
-                        .with_sender("org.freedesktop.Notifications");
-                    let _ = conn.add_match(rule, move |(id, _reason): (u32, u32), _: &Connection, _: &Message| {
-                        take_notification(&ids, id);
+                    let leaving = leaving.clone();
+                    let rule = MatchRule::new_signal(DAEMON_IFACE, "Stopping")
+                        .with_sender(DAEMON_BUS_NAME)
+                        .with_path(DAEMON_PATH);
+                    let _ = conn.add_match(rule, move |_: (), _: &Connection, _: &Message| {
+                        leaving.store(true, Ordering::SeqCst);
                         true
                     });
+                }
+
+                // Clickable notifications sent directly by the GUI when the daemon is off.
+                {
+                    let app = app.clone();
+                    notify::on_click(move |target, token| show(&app, &target, token));
                 }
 
                 // Watch daemon appearing/disappearing on D-Bus (broker filters by arg0).
@@ -704,6 +901,7 @@ mod linux {
                             }
                             if !new_owner.is_empty() {
                                 // Daemon came online: hand off IDLE completely so there are no duplicates.
+                                leaving.store(false, Ordering::SeqCst);
                                 app.state::<idle::Watchers>().stop_all();
                                 let app2 = app.clone();
                                 std::thread::spawn(move || {
@@ -714,8 +912,12 @@ mod linux {
                                 // Daemon stopped: transparently resume local IDLE watchers.
                                 app.state::<idle::Watchers>().sync(tauri_sink(&app));
                                 let app2 = app.clone();
+                                let crashed = !leaving.swap(false, Ordering::SeqCst);
                                 std::thread::spawn(move || {
                                     let _ = app2.emit("daemon://status", status());
+                                    if crashed {
+                                        tell_if_it_stays_down();
+                                    }
                                 });
                             }
                             true
@@ -729,6 +931,12 @@ mod linux {
                     std::thread::spawn(move || super::emit_initial_health(&app2));
                 } else {
                     app.state::<idle::Watchers>().sync(tauri_sink(&app));
+                    // enabled but not there (stopped from the tray, or it crashed): opening the app starts it
+                    std::thread::spawn(|| {
+                        if let Err(e) = start_if_enabled() {
+                            eprintln!("{e}");
+                        }
+                    });
                 }
 
                 while conn.process(Duration::from_secs(3600)).is_ok() && conn.channel().is_connected() {}
@@ -736,12 +944,41 @@ mod linux {
             .ok();
     }
 
-    fn focus_main_window(app: &AppHandle) {
-        if let Some(win) = app.get_webview_window("main") {
-            let _ = win.unminimize();
-            let _ = win.show();
-            let _ = win.set_focus();
+    /// systemd starts a daemon that crashed again after 5 seconds: only one that does not come back is news.
+    fn tell_if_it_stays_down() {
+        if !wait_until_running(true, Duration::from_secs(9)) && status().enabled && config::load().alerts {
+            notify::send(
+                &tr!("The background mail daemon stopped unexpectedly"),
+                &tr!("New mail is announced only while this window is open. You can start it again in the settings."),
+                "settings",
+            );
         }
+    }
+
+    fn show(app: &AppHandle, target: &str, token: String) {
+        focus_main_window(app, token);
+        if !target.is_empty() {
+            let _ = app.emit("app://show", target);
+        }
+    }
+
+    /// `token`: from the click in the tray. Without one a Wayland compositor may only mark the window as urgent.
+    fn focus_main_window(app: &AppHandle, token: String) {
+        let Some(win) = app.get_webview_window("main") else { return };
+        let _ = win.unminimize();
+        let _ = win.show();
+        if token.is_empty() {
+            let _ = win.set_focus();
+            return;
+        }
+        let w = win.clone();
+        let _ = win.run_on_main_thread(move || {
+            use gtk::prelude::GtkWindowExt;
+            if let Ok(gtk) = w.gtk_window() {
+                gtk.set_startup_id(&token);
+            }
+            let _ = w.set_focus();
+        });
     }
 
     // ---------- D-Bus client helpers ----------
@@ -783,6 +1020,26 @@ mod linux {
             .method_call::<(Vec<(String, bool)>,), _, _, _>(DAEMON_IFACE, "Status", ())
             .ok()
             .map(|(v,)| v)
+    }
+
+    /// What the daemon says of itself: state and words.
+    fn daemon_state(c: &Connection) -> Option<(String, String)> {
+        c.with_proxy(DAEMON_BUS_NAME, DAEMON_PATH, DBUS_CALL_TIMEOUT).method_call(DAEMON_IFACE, "State", ()).ok()
+    }
+
+    pub fn set_paused(paused: bool) -> Result<DaemonStatus, String> {
+        let c = Connection::new_session().map_err(|e| tr!("Could not connect to the D-Bus session bus: {0}", e))?;
+        c.with_proxy(DAEMON_BUS_NAME, DAEMON_PATH, DBUS_CALL_TIMEOUT)
+            .method_call::<(), _, _, _>(DAEMON_IFACE, if paused { "Pause" } else { "Resume" }, ())
+            .map_err(|_| tr!("The background daemon did not respond on D-Bus"))?;
+        Ok(status())
+    }
+
+    pub fn quit() {
+        if is_running() {
+            let _ = call_quit();
+            wait_until_running(false, Duration::from_secs(3));
+        }
     }
 
     fn call_quit() -> bool {
@@ -979,14 +1236,36 @@ mod linux {
     }
 
     pub fn status() -> DaemonStatus {
-        let running = is_running();
-        if has_systemd_user() {
-            let enabled = is_systemd_enabled();
-            DaemonStatus { backend: "systemd", enabled, running }
-        } else {
-            let enabled = autostart_path().ok().is_some_and(|p| p.is_file());
-            DaemonStatus { backend: "autostart", enabled, running }
+        let bus = Connection::new_session().ok();
+        let running = bus.as_ref().is_some_and(|c| name_has_owner(c, DAEMON_BUS_NAME));
+        let tray = bus.as_ref().is_some_and(tray::available);
+        // a daemon of an earlier version does not say
+        let said = || bus.as_ref().and_then(daemon_state).unwrap_or(("running".into(), String::new()));
+        let (state, detail) = if running { said() } else { ("stopped".into(), String::new()) };
+        let (backend, enabled) = if has_systemd_user() { ("systemd", is_systemd_enabled()) } else { ("autostart", autostart_path().ok().is_some_and(|p| p.is_file())) };
+        DaemonStatus { backend, enabled, running, state, detail, tray }
+    }
+
+    fn start_if_enabled() -> Result<(), String> {
+        let st = status();
+        if !st.enabled || st.running {
+            return Ok(());
         }
+        if st.backend == "systemd" { systemctl(&["start", SERVICE_NAME]) } else { spawn_daemon(&desktop::current_executable()?) }
+    }
+
+    fn spawn_daemon(exe: &Path) -> Result<(), String> {
+        let mut child = Command::new(exe)
+            .arg("--daemon")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| tr!("Could not start the background daemon: {0}", e))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
     }
 
     pub fn set_enabled(enabled: bool) -> Result<DaemonStatus, String> {
@@ -1016,17 +1295,7 @@ mod linux {
                 let entry = render_autostart_entry(&exe)?;
                 write_file_atomic(&autostart_path()?, &entry)?;
                 if !is_running() {
-                    let mut cmd = Command::new(&exe);
-                    cmd.arg("--daemon")
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null());
-                    let mut child = cmd
-                        .spawn()
-                        .map_err(|e| tr!("Could not start the background daemon: {0}", e))?;
-                    std::thread::spawn(move || {
-                        let _ = child.wait();
-                    });
+                    spawn_daemon(&exe)?;
                     if !wait_until_running(true, Duration::from_secs(4)) {
                         return Err(tr!("The background daemon did not respond on D-Bus"));
                     }
@@ -1068,17 +1337,8 @@ mod linux {
         } else if st.backend == "autostart" && st.running {
             let _ = call_quit();
             let _ = wait_until_running(false, Duration::from_secs(2));
-            if let Ok(exe) = desktop::current_executable()
-                && let Ok(mut child) = Command::new(&exe)
-                    .arg("--daemon")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-            {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
+            if let Ok(exe) = desktop::current_executable() {
+                let _ = spawn_daemon(&exe);
             }
         }
     }
@@ -1107,19 +1367,6 @@ mod linux {
         fn control_chars_in_exe_path_are_rejected() {
             assert!(quote_systemd(Path::new("/usr/bin/yata\nExecStart=/bin/evil")).is_err());
             assert!(quote_desktop(Path::new("/usr/bin/yata\r\nExec=/bin/evil")).is_err());
-        }
-
-        #[test]
-        fn tracked_notification_ids_are_bounded_and_deduplicated() {
-            let ids = Mutex::new(VecDeque::new());
-            for i in 1..=(MAX_TRACKED_NOTIFICATIONS as u32 + 10) {
-                remember_notification(&ids, i);
-            }
-            remember_notification(&ids, 70);
-            assert_eq!(ids.lock().unwrap().len(), MAX_TRACKED_NOTIFICATIONS);
-            assert!(!take_notification(&ids, 1)); // evicted
-            assert!(take_notification(&ids, 70));
-            assert!(!take_notification(&ids, 70)); // taken once
         }
     }
 }

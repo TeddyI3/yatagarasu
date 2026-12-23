@@ -3,7 +3,7 @@
   import { onDestroy, onMount, tick } from "svelte";
   import { api, errorText, type Outgoing } from "#lib/api.js";
   import { fileSize } from "#lib/format.js";
-  import { prompts, rewriteModes, splitSubject, streamAi, type AiStream } from "#lib/ai.js";
+  import { prompts, rewriteModes, splitSubject, streamAi, wasCancelled, type AiStream } from "#lib/ai.js";
   import { confirmNoSecrets, findSecrets } from "#lib/secrets.js";
   import { press } from "#lib/keys.js";
   import { inFront, modal } from "#lib/dialog.js";
@@ -223,7 +223,7 @@
       cancelAnimationFrame(frame);
       frame = 0;
       if (backup !== null) d.body = backup;
-      if (e !== t("Cancelled")) app.notify(errorText(e), "error");
+      if (!wasCancelled(e)) app.notify(errorText(e), "error");
     } finally {
       aiMode = "idle";
       current = null;
@@ -425,12 +425,6 @@
     display: grid;
     place-items: center;
     z-index: 50;
-    animation: fade 0.15s ease-out;
-  }
-  @keyframes fade {
-    from {
-      opacity: 0;
-    }
   }
   .sheet {
     width: min(760px, calc(100vw - 80px));
@@ -441,13 +435,7 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    animation: pop 0.22s cubic-bezier(0.2, 0.9, 0.3, 1.15);
-  }
-  @keyframes pop {
-    from {
-      transform: translateY(12px) scale(0.97);
-      opacity: 0;
-    }
+    animation: var(--enter-sheet);
   }
   header {
     height: 46px;

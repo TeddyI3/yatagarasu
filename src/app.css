@@ -27,6 +27,8 @@
   --warning: oklch(0.3831 0.0841 85);
   --danger-soft: oklch(0.94 0.035 20);
   --shadow-card: 0 0 0 1px oklch(0.1408 0.0044 285 / 0.07), 0 1px 2px oklch(0.1408 0.0044 285 / 0.04), 0 2px 6px oklch(0.1408 0.0044 285 / 0.03);
+  /* the edge of a card as tall as an email: see .open in Reader.svelte */
+  --shadow-tall: 0 0 0 1px oklch(0.1408 0.0044 285 / 0.09);
   --scrim: oklch(0.1408 0.0044 285 / 0.14);
   /* account marks: a dot or a letter, never a fill */
   --acct-1: oklch(0.56 0.115 233);
@@ -63,6 +65,18 @@
   --danger: oklch(0.3983 0.1422 24.2);
   --flag: oklch(0.575 0.125 72);
   --radius: 12px;
+
+  /* Motion (src/lib/motion.ts picks smooth or reduced). Components use these, never values of their own:
+     fast for hover and menus, normal for popovers and what folds, slow for windows and panels. */
+  --motion-fast: 120ms;
+  --motion-normal: 160ms;
+  --motion-slow: 200ms;
+  --ease-enter: cubic-bezier(0.16, 1, 0.3, 1); /* what appears */
+  --ease-standard: cubic-bezier(0.4, 0, 0.2, 1); /* what goes back and forth */
+  --enter-fade: motion-fade var(--motion-normal) var(--ease-enter) backwards;
+  --enter-pop: motion-rise var(--motion-normal) var(--ease-enter) backwards;
+  --enter-sheet: motion-rise var(--motion-slow) var(--ease-enter) backwards;
+  --enter-slide: motion-slide var(--motion-slow) var(--ease-enter) backwards;
   color-scheme: light;
 }
 
@@ -84,6 +98,7 @@
     --warning: oklch(0.8499 0.1222 80.6);
     --danger-soft: oklch(0.31 0.075 20 / 0.55);
     --shadow-card: 0 0 0 1px oklch(1 0 0 / 0.06), inset 0 1px 0 oklch(1 0 0 / 0.03), 0 1px 2px oklch(0 0 0 / 0.3);
+    --shadow-tall: 0 0 0 1px oklch(1 0 0 / 0.06);
     --scrim: oklch(0 0 0 / 0.6);
     --acct-1: oklch(0.8 0.12 233);
     --acct-2: oklch(0.72 0.17 45);
@@ -229,7 +244,7 @@ kbd {
   border-radius: 6px;
   color: var(--text-2);
   font-weight: 500;
-  transition: background 0.12s, color 0.12s;
+  transition: background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
 }
 .tb-btn:hover:not(:disabled) {
   background: var(--bg-hover);
@@ -257,7 +272,7 @@ kbd {
   background: none;
   font-weight: 500;
   box-shadow: inset 0 0 0 1px var(--separator-strong);
-  transition: background 0.12s;
+  transition: background var(--motion-fast) var(--ease-standard);
 }
 .btn:hover:not(:disabled) {
   background: var(--bg-hover);
@@ -293,7 +308,6 @@ kbd {
   background: var(--bg-input);
   /* the fill alone does not show where the field is */
   box-shadow: inset 0 0 0 1px var(--field-edge);
-  transition: box-shadow 0.15s;
 }
 .field:focus {
   box-shadow: inset 0 0 0 1px var(--accent), 0 0 0 3px var(--accent-soft);
@@ -347,7 +361,7 @@ html[data-pointer] select:is(.field, .provider):focus-visible {
 
 /* ---------- motion (src/lib/motion.ts) ---------- */
 
-/* reduced: no decorative animation or transition (default with the system's "reduce motion") */
+/* reduced: everything is where it goes at once; colors still answer to the pointer (default with the system's "reduce motion") */
 html[data-motion="reduced"] *,
 html[data-motion="reduced"] *::before,
 html[data-motion="reduced"] *::after {
@@ -362,46 +376,33 @@ html[data-motion="reduced"] .spinner {
   animation-iteration-count: infinite !important;
 }
 
-/* full, macOS style: only transform and opacity, which WebKit animates on the
-   GPU compositor without repainting; spring-like easing as in AppKit.
+/* Entrances. Only transform and opacity, which are composited without layout; no scale, no bounce.
    Fill mode "backwards", never "both": a transform kept after the animation
    makes the element the containing block of position: fixed descendants, and
    the context menus inside the list, the reader and the calendar would open
    far from the pointer or clipped. Menus themselves only fade, so that their
    submenus are never moved. */
-html[data-motion="full"] {
-  --spring: cubic-bezier(0.2, 0.9, 0.3, 1.12);
-  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+.backdrop,
+.mode-view {
+  animation: var(--enter-fade);
 }
-html[data-motion="full"] .backdrop {
-  animation: yata-fade 0.2s ease-out backwards;
+.ctx {
+  animation: motion-fade var(--motion-fast) var(--ease-enter) backwards;
 }
-html[data-motion="full"] .ctx {
-  animation: yata-fade 0.12s ease-out backwards;
+.panel {
+  animation: var(--enter-slide);
 }
-html[data-motion="full"] .panel {
-  animation: yata-slide-left 0.28s var(--ease-out) backwards;
+.message-in {
+  animation: motion-fade var(--motion-fast) var(--ease-enter) backwards;
 }
-html[data-motion="full"] .mode-view {
-  animation: yata-fade-rise 0.24s var(--ease-out) backwards;
-}
-html[data-motion="full"] .message-in {
-  animation: yata-fade-rise 0.2s var(--ease-out) backwards;
-}
-html[data-motion="full"] .update {
-  animation: yata-rise 0.36s var(--spring) backwards;
-}
-@keyframes yata-fade {
+@keyframes motion-fade {
   from { opacity: 0; }
 }
-@keyframes yata-slide-left {
-  from { opacity: 0; transform: translateX(24px); }
+@keyframes motion-rise {
+  from { opacity: 0; transform: translateY(8px); }
 }
-@keyframes yata-fade-rise {
-  from { opacity: 0; transform: translateY(6px); }
-}
-@keyframes yata-rise {
-  from { opacity: 0; transform: translateY(16px) scale(0.97); }
+@keyframes motion-slide {
+  from { opacity: 0; transform: translateX(16px); }
 }
 
 /* ---------- PDF export (src/lib/print.ts) ---------- */

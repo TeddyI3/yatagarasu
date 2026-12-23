@@ -27,7 +27,10 @@
   }
   // the program is installed from another window: look again when this one comes back
   onMount(() => {
-    const look = () => app.checkAi();
+    const look = () => {
+      if (report.provider?.kind !== "command") return; // a service is asked only when the user wants
+      app.checkAi();
+    };
     window.addEventListener("focus", look);
     return () => window.removeEventListener("focus", look);
   });
@@ -41,23 +44,30 @@
     <button class="btn small" onclick={() => app.openAiSettings()}>{report.state === "unconfigured" ? t("Set up…") : t("AI settings")}</button>
   </div>
 {:else if report.state === "checking"}
-  <div class="setup"><div class="spinner"></div></div>
+  <div class="setup" role="status"><div class="spinner"></div>{#if report.provider && report.provider.kind !== "command"}<p>{t("Connecting to {0}…", name)}</p>{/if}</div>
 {:else}
   <div class="setup">
     <span class="mark" class:off={report.state !== "unconfigured"}><Icon name={report.state === "unconfigured" ? "sparkles" : "junk"} size={22} /></span>
     {#if report.state === "unconfigured"}
       <h2>{t("The assistant is not set up")}</h2>
-      <p>{t("It can summarize a message, draft a reply, answer questions about it and sort the list. To do so it runs an AI program that you choose, for example Claude Code, Codex or Ollama.")}</p>
+      <p>{t("It can summarize a message, draft a reply, answer questions about it and sort the list. To do so it needs an AI provider, which you choose.")}</p>
+      <ul>
+        <li>{t("A service, with your API key: Anthropic, OpenAI, Google Gemini, or any that is compatible with OpenAI.")}</li>
+        <li>{t("A program on this computer, such as Claude Code, Codex or Ollama.")}</li>
+      </ul>
       <p>{t("None is connected now, and no email goes to an AI until you set one up.")}</p>
       {#if found.length}<p class="found"><Icon name="check" size={13} stroke={2} /> <span>{t("Found on this computer: {0}", found.join(", "))}</span></p>{/if}
       <button class="btn primary" onclick={() => app.openAiSettings()}>{t("Set up the assistant")}</button>
-      <p class="note">{t("In the settings you add the program, test it, and sign in if it asks for it. Yatagarasu keeps no AI keys: each program uses its own sign-in.")}</p>
+      <p class="note">{t("API keys stay in the system keyring. Programs use their own sign-in.")}</p>
     {:else}
       <h2>{report.state === "incomplete" ? t("{0} is not set up completely", name) : t("{0} cannot be used now", name)}</h2>
       <p class="problem">{report.problem}</p>
-      {#if report.state === "incomplete"}
+      {#if report.toFix}
         <p>{t("Put it right in the settings, then come back here.")}</p>
-        <button class="btn primary" onclick={() => app.openAiSettings()}>{t("Open the AI settings")}</button>
+        <div class="row">
+          <button class="btn primary" onclick={() => app.openAiSettings()}>{t("Open the AI settings")}</button>
+          {#if report.state !== "incomplete"}<button class="btn" disabled={checking} onclick={again}>{t("Check again")}</button>{/if}
+        </div>
       {:else}
         <p>{t("Once it is fixed, press “Check again”. You can also choose another provider in the settings.")}</p>
         <div class="row">
@@ -98,8 +108,15 @@
     font-weight: 600;
     color: var(--text);
   }
-  p {
+  p,
+  ul {
     margin: 0;
+  }
+  ul {
+    padding-left: 18px;
+  }
+  li + li {
+    margin-top: 4px;
   }
   .found {
     display: flex;
