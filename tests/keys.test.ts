@@ -53,3 +53,10 @@ test("a release that never arrives does not switch the shortcuts off for good", 
   s.forget();
   assert.equal(s.held(9001), false, "and when the window loses the focus");
 });
+
+test("Shift+Tab, which WebKitGTK does not name, is a key for the app", () => {
+  const back = { key: "Unidentified", code: "Tab", ctrlKey: false, altKey: false, metaKey: false };
+  assert.equal(pressOf(back, false), "plain");
+  assert.equal(pressOf({ ...back, altKey: true }, false), null, "Alt+Shift+Tab is the window manager's");
+  assert.equal(pressOf({ ...back, code: "Fn" }, false), null);
+});

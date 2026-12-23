@@ -22,7 +22,7 @@
   // letter move, → and Enter open a submenu, ← goes back, Esc and Tab close.
   import { onMount, tick } from "svelte";
   import { layer } from "#lib/dialog.js";
-  import { press } from "#lib/keys.js";
+  import { isTab, press } from "#lib/keys.js";
   import { app } from "#lib/state.svelte.js";
   import Icon from "./Icon.svelte";
   import Self from "./ContextMenu.svelte";
@@ -101,7 +101,7 @@
     e.stopPropagation();
     if (how === "command") return;
     e.preventDefault();
-    if (e.key === "Tab" || (e.key === "Escape" && !inSub)) onclose();
+    if (isTab(e) || (e.key === "Escape" && !inSub)) onclose();
     else key(e);
   }
 

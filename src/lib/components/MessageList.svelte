@@ -495,6 +495,7 @@
     padding: 0 8px 0 10px;
     border-radius: 8px;
     background: var(--bg-hover);
+    box-shadow: inset 0 0 0 1px var(--field-edge);
     color: var(--text-2);
     transition: box-shadow 0.15s;
   }

@@ -86,6 +86,13 @@
   const size = (path) => (path === "INBOX" ? Number(q.get("n") ?? 45) : path === "Junk" ? 0 : 6);
   const box = (acc, path) => (boxes[`${acc}\0${path}`] ??= fill(acc, path, size(path)));
   const page = (rows, offset = 0, limit = 40) => ({ total: rows.length, messages: structuredClone(rows.slice(offset, offset + limit)) });
+  /** moves messages and gives them another uid, as a server does */
+  const move = (acc, from, uids, to) => {
+    const rows = box(acc, from).filter((m) => uids.includes(m.uid));
+    keep(acc, from, (m) => !uids.includes(m.uid));
+    let uid = Math.max(5000, ...box(acc, to).map((m) => m.uid));
+    boxes[`${acc}\0${to}`] = [...rows.map((m) => ({ ...m, folder: to, uid: ++uid })), ...box(acc, to)].sort((x, y) => y.date - x.date);
+  };
   const keep = (acc, path, test) => void (boxes[`${acc}\0${path}`] = box(acc, path).filter(test));
 
   // ---------- AI ----------
@@ -195,7 +202,7 @@
       const m = box(a, f).find((x) => x.uid === uid);
       if (!m) throw "Message not found";
       m.seen = true;
-      const kind = uid === 1000 && q.get("body") ? q.get("body") : senders[(1000 - uid) % 8][3];
+      const kind = uid === 1000 && q.get("body") ? q.get("body") : senders.find((s) => s[1] === m.from.address)[3];
       return {
         ...m, inReplyTo: null, draft: f === "Drafts", replyTo: [], cc: [], references: [], html: html[kind] ?? null, text: texts[m.from.address] ?? "Hi Alex", senderVerified: true,
         attachments: m.hasAttachments ? [{ index: 0, name: "poster-v2.pdf", mime: "application/pdf", size: 481000 }] : [],
@@ -204,8 +211,13 @@
     },
     set_flag: async ({ account: a, folder: f, uid, flag, on }) => void box(a, f).filter((m) => m.uid === uid).forEach((m) => (m[flag] = on)),
     set_flags: async ({ account: a, folder: f, uids, flag, on }) => void box(a, f).filter((m) => uids.includes(m.uid)).forEach((m) => (m[flag] = on)),
-    move_message: async ({ account: a, folder: f, uid }) => keep(a, f, (m) => m.uid !== uid),
-    move_messages: async ({ account: a, folder: f, uids }) => keep(a, f, (m) => !uids.includes(m.uid)),
+    move_message: async ({ account: a, folder: f, uid, target }) => move(a, f, [uid], target),
+    move_messages: async ({ account: a, folder: f, uids, target }) => move(a, f, uids, target),
+    undo_move: async ({ account: a, folder: f, target, ids }) => {
+      const uids = box(a, target).filter((m) => ids.includes(m.messageId)).map((m) => m.uid);
+      move(a, target, uids, f);
+      return uids.length;
+    },
     delete_message: async ({ account: a, folder: f, uid }) => keep(a, f, (m) => m.uid !== uid),
     ensure_archive: async ({ account: a }) => folders[a],
     triage_get: async ({ keys }) => (q.get("triage") ? keys.slice(0, 12).map((k, i) => ({ ...k, cat: ["important", "action", "personal", "work", "notification", "newsletter", "promotion"][i % 7], why: "from a person you write to" })) : []),
@@ -241,6 +253,10 @@
     },
     "plugin:event|unlisten": async ({ event: name, eventId }) => void (listeners[name] = (listeners[name] ?? []).filter((l) => l.id !== eventId)),
     "plugin:window|set_title": async ({ value }) => void (document.title = value),
+    "plugin:window|inner_size": async () => ({ width: innerWidth, height: innerHeight }),
+    "plugin:window|scale_factor": async () => 1,
+    // only noted: this browser gives the page no zoom of its own
+    "plugin:webview|set_webview_zoom": async ({ value }) => void (window.__mock.zoom = value),
     "plugin:app|version": async () => "0.0.0",
   };
   for (const name of ["ai_cancel", "ai_input", "calendar_create", "calendar_update", "export_eml", "export_eml_many", "export_pdf", "mark_folder_read", "oauth_cancel", "open_link", "remove_attachment", "triage_put"]) command[name] = nothing;
@@ -267,7 +283,7 @@
   window.alert = (text) => void window.__TAURI_INTERNALS__.invoke("plugin:dialog|message", { message: String(text) });
   window.confirm = async (text) => "Ok" === (await window.__TAURI_INTERNALS__.invoke("plugin:dialog|message", { message: String(text), buttons: "OkCancel" }));
 
-  window.__mock = { accounts, box, boxes, config, events: () => events, folders, installed, offline: q.get("offline") ?? "", latency: Number(q.get("latency") ?? 0) };
+  window.__mock = { zoom: 1, accounts, box, boxes, config, events: () => events, folders, installed, offline: q.get("offline") ?? "", latency: Number(q.get("latency") ?? 0) };
   window.__errors = [];
   addEventListener("error", (e) => window.__errors.push(e.message));
   addEventListener("unhandledrejection", (e) => window.__errors.push("rejection: " + String(e.reason)));

@@ -3,6 +3,7 @@
   import "./app.css";
   import { onMount } from "svelte";
   import { listen } from "@tauri-apps/api/event";
+  import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { app } from "#lib/state.svelte.js";
   import type { AttachmentRef } from "#lib/api.js";
@@ -23,6 +24,7 @@
   import { offButtons } from "#lib/dialog.js";
   import { press, watchKeys } from "#lib/keys.js";
   import { t } from "#lib/i18n/index.js";
+  import { roomFor } from "#lib/zoom.js";
 
   // native title bar: "Inbox — 3 unread · Yatagarasu"
   $effect(() => {
@@ -34,6 +36,22 @@
     const unread = app.viewUnread;
     const title = name ? `${name}${unread ? ` — ${t("{0} unread", unread)}` : ""} · Yatagarasu` : "Yatagarasu";
     getCurrentWindow().setTitle(title).catch(() => {});
+  });
+
+  // the size of the window itself: innerWidth changes with the zoom
+  onMount(() => {
+    const measure = async () => {
+      const w = getCurrentWindow();
+      const [size, scale] = await Promise.all([w.innerSize(), w.scaleFactor()]);
+      app.zoomRoom = roomFor(size.width / scale, size.height / scale);
+    };
+    const onResize = () => measure().catch((e) => app.logError(String(e)));
+    onResize();
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  });
+  $effect(() => {
+    getCurrentWebview().setZoom(app.zoomNow).catch((e) => app.logError(String(e)));
   });
 
   onMount(watchKeys);
@@ -94,7 +112,15 @@
   /** a window is open over the app */
   let covered = $derived(!!(app.draft || app.settingsOpen || app.pendingLink || cal.editing || app.paletteOpen || app.question));
 
+  /** Ctrl with +, - and 0: the size, also with a window open. "=" is the key of "+" on many keyboards. */
+  const zoomKey = (key: string) => (key === "+" || key === "=" ? 1 : key === "-" ? -1 : key === "0" ? 0 : null);
+
   function onKey(e: KeyboardEvent) {
+    const zoom = press(e) === "command" ? zoomKey(e.key) : null;
+    if (zoom !== null) {
+      e.preventDefault();
+      return app.setZoom(zoom);
+    }
     // the window in front has its own keys; and so has a control that used this one
     if (e.defaultPrevented || covered) return;
     // Alt, Super and what is pressed with them belong to the window manager
@@ -123,6 +149,7 @@
     else if (mod && k === "p") { e.preventDefault(); if (many) app.exportPdf(picked); else if (m) app.exportPdf([m]); }
     else if (mod && k === ",") { e.preventDefault(); app.settingsOpen = true; }
     else if (typing(e)) return;
+    else if (mod && k === "z" && app.toast?.undo) { e.preventDefault(); app.toast.undo(); }
     else if (mod && k === "a") { e.preventDefault(); app.pickAll(); }
     else if (mod) return;
     else if (k === "escape" && app.picked.length) { e.preventDefault(); app.clearPicked(); }
@@ -230,7 +257,8 @@
         onfocusout={() => app.holdToast(false)}
       >
         <span>{app.toast.text}</span>
-        <button aria-label={t("Close")} onclick={() => (app.toast = null)}><Icon name="close" size={13} /></button>
+        {#if app.toast.undo}<button class="undo" title="Ctrl+Z" onclick={app.toast.undo}>{t("Undo")}</button>{/if}
+        <button class="x" aria-label={t("Close")} onclick={() => (app.toast = null)}><Icon name="close" size={13} /></button>
       </div>
     {/if}
   </div>
@@ -314,11 +342,16 @@
     flex: none;
     display: grid;
     place-items: center;
-    width: 24px;
+    min-width: 24px;
     height: 24px;
     margin: -3px 0;
     border-radius: 6px;
     color: inherit;
+  }
+  .toast .undo {
+    padding: 0 8px;
+    color: var(--accent-text);
+    font-weight: 600;
   }
   .toast button:hover {
     background: color-mix(in oklch, currentColor 14%, transparent);

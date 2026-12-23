@@ -14,7 +14,7 @@
 
 ## 1. Summary
 
-The audit found **65 problems**: 3 critical, 21 high, 28 medium, 13 low. **59 are fixed and verified**, among them every critical and high one. 6 remain, with the reason and a proposal (section 11).
+The audit found **67 problems**: 3 critical, 21 high, 29 medium, 14 low. **66 are fixed and verified**. One is kept on purpose, with the reason (section 11).
 
 What mattered most:
 
@@ -36,7 +36,7 @@ What mattered most:
 | Width of the message in the smallest window, with the assistant open | 284 px, 0 | 376 px, 530 px |
 | Presses of Tab to cross the message list | 29 | 1 |
 | Requests at the end of the list without a connection | 54 in 3 seconds, without end | 4 at most |
-| Interface tests that pass, of 288 | 77 | 288 |
+| Interface tests that pass, of 296 | 57 | 296 |
 
 ---
 
@@ -64,12 +64,13 @@ What mattered most:
 **How it was measured.**
 
 - *Every screen.* 51 situations of the interface, in the dark and light themes and in the engine the app uses on Linux, with a fake backend: contrast, names, cut labels, size of the targets, size of the text. Then in Italian, whose words are longer, and in the smallest window (940×560).
-- *Behavior.* 84 tests that press keys and click: `npm run test:ui`, see the README. The same tests run on 0.4.0 give the “before”.
+- *Behavior.* 92 tests that press keys and click: `npm run test:ui`, see the README. The same tests run on 0.4.0 give the “before”.
 - *A real keyboard and mouse.* Super, Alt, the menus and the window of an event were also tried with events that go through the compositor, as from a desk. On 0.4.0 `Super+E`, `Super+Del` and `Super+L` moved two messages and flagged a third; now nothing is called and not a point of the screen changes.
+- *A real mail server.* “Undo” was tried from the window of the real app to a Dovecot server on the same computer, made for the test.
 - *An outside tool.* axe-core 4.14.1 on the same screens. It is not part of the repository.
 - *The real app.* An isolated copy, with its own home folder, invented accounts and no network: questions before sending and removing, states of the assistant, 15 emails in both themes, start without a connection.
 
-**What was not done.** No sessions with users and none with a screen reader (Orca): an inspection like this one finds many problems, not all. macOS and Windows were not tried. The tests do not reach real mail servers. Counts are those of one run: the calendar shows the hour of the day, and another run may differ by a few units.
+**What was not done.** No sessions with users and none with a screen reader (Orca): an inspection like this one finds many problems, not all. macOS and Windows were not tried. `npm run test:ui` reaches no mail server, and “Undo” was not tried on Gmail, which has its own search. Counts are those of one run: the calendar shows the hour of the day, and another run may differ by a few units.
 
 ---
 
@@ -160,9 +161,10 @@ What mattered most:
 | **UX-47** | Boxes and radio buttons · off | Off, they were drawn at 1.5 to 1.9:1 in both themes: that another provider could be chosen as the default was hard to see. | Accessibility | N6; WCAG 1.4.11 (AA) | An edge of 4.8:1 or more | Fixed · all screens, by pixel; UI “a box that is off keeps its edge…” |
 | **UX-48** | Sidebar · folders and calendars not read | A spinner without end. | Usability | N1 | “Folders not loaded”, “No calendars” | Fixed · UI “a list that does not load says why, and tries again” |
 | **UX-49** | Calendar · hours of a week without events | They could not be scrolled with the keyboard. | Accessibility | WCAG 2.1.1 (A) | The hours are a stop for Tab | Fixed · axe-core |
-| **UX-50** | Message list, reader · undo | Archive and delete have no “Undo”. The message can be taken back from Archive or Trash. | Usability | N3 | A notice with “Undo” for a few seconds | Open |
-| **UX-51** | Whole app · size of the text | The app has no zoom of its own: text grows only with the scale of the desktop. The layout holds down to 940×560 px, that is, a 1880×1120 window at 200 %. | Accessibility | WCAG 1.4.4 (AA) | `Ctrl` with `+`, `-` and `0`: Tauri has it (`zoomHotkeysEnabled`), but it needs one more permission in the capabilities | Open |
-| **UX-52** | Fields · edge | The edge now shows in both themes, at about 1.5:1; WCAG asks 3:1 where nothing else marks the field. A label stands beside each field, and the focus ring has 5:1. | Accessibility | WCAG 1.4.11 (AA) | A stronger edge, for everyone or with `prefers-contrast: more`: it changes the look of every form | Open |
+| **UX-50** | Message list, reader · undo | Archive and delete have no “Undo”. The message can be taken back from Archive or Trash. | Usability | N3 | A notice with “Undo” for 8 seconds, and `Ctrl+Z`. The messages are found again by Message-ID; up to 100 at a time | Fixed · UI “an archived message comes back…” and two more; real app; `cargo test` on a mail server |
+| **UX-51** | Whole app · size of the text | The app had no zoom of its own: text grew only with the scale of the desktop. | Accessibility | WCAG 1.4.4 (AA) | `Ctrl` with `+`, `-` and `0`, and in the settings: 80 to 200 %, as far as the window has room. 200 % needs 1880×1120, the window as it opens reaches 125 % | Fixed · UI “Ctrl with +, - and 0…”, “the zoom stops where…”; real app |
+| **UX-52** | Fields · edge | The edge was at about 1.5:1; WCAG asks 3:1 where nothing else marks the field. Lists did not draw it at all. | Accessibility | WCAG 1.4.11 (AA) | One color for the edge of every field (`--field-edge`), 3:1 or more in both themes | Fixed · all screens, by pixel |
+| **UX-66** | Every window · `Shift+Tab` | WebKitGTK calls it “Unidentified”: not recognized, it left the window for what is behind, and did not show the ring. Found while testing UX-63. | Accessibility | WCAG 2.4.3 (A) | It is known by its position (`isTab`) | Fixed · UI “focus goes in, stays…”, now backwards too |
 
 ### Low
 
@@ -178,9 +180,10 @@ What mattered most:
 | **UX-60** | Small defects of form | “in progress” out of line; a missing space and visible backticks in the notes about providers; the banner for remote content without its ground in the dark theme. | Visual | N8 | Corrected | Fixed · looked at |
 | **UX-61** | Structure of the page | The list was outside every landmark, menu items outside a menu, the window of an event skipped a heading level, a `form` had the role of a dialog. | Accessibility | WCAG 1.3.1 (A) | Corrected | Fixed · axe-core |
 | **UX-62** | Account form · purpose of the fields | Name, email, user and password did not declare it. | Accessibility | WCAG 1.3.5 (AA) | `autocomplete` | Fixed · read in the code |
-| **UX-63** | Notices · “Close” with a window open | Tab does not reach it. The notice is announced and goes away by itself. | Accessibility | WCAG 2.1.1 (A) | `Esc` closes the notice first | Open |
-| **UX-64** | Command palette · notices | An error can cover the last entries for up to 9 seconds. | Visual | N8 | Notices beside the palette | Open |
+| **UX-63** | Notices · “Close” with a window open | Tab did not reach it. | Accessibility | WCAG 2.1.1 (A) | Tab goes from the window to the notice and back; closed, it gives the focus back | Fixed · UI “Tab reaches a notice…” |
+| **UX-64** | Command palette · notices | An error could cover the last entries for up to 9 seconds. | Visual | N8 | The palette ends above the notice | Fixed · UI “a notice does not cover the palette” |
 | **UX-65** | Calendar · events of the month | They are 19 px high, so that four fit in a day. The day view has them large. | Accessibility | WCAG 2.5.8 (AA) | — | Kept on purpose |
+| **UX-67** | Command palette · mouse at rest | With the arrows, the list scrolls under the mouse, and the entry under it took the choice. Found while testing UX-64. | Functional bug | N5 | Only a mouse that moves chooses | Fixed · UI “a notice does not cover the palette” |
 
 ---
 
@@ -201,8 +204,8 @@ The numbers are those of the register; a dash means that nothing was found. UX-2
 | Settings, Account | – | – | 02, 23, 34 | 56 | 02 | 56 | – | – | – | 22, 23, 44, 52, 62 |
 | Settings, Assistant | 20 | – | 23, 34 | 37 | 40 | 47 | – | 37, 60 | 20 | 22, 23, 44, 47, 52 |
 | Settings, General | – | – | 23, 35 | – | 32 | 47 | – | – | – | 23, 32, 47 |
-| Palette and menus | 14 | – | 23, 42 | 14 | – | – | – | 64 | – | 23, 24 |
-| Dialogs and notices | 33 | – | 02, 23, 34, 35 | – | 01, 02 | – | – | 64 | 01, 33 | 23, 63 |
+| Palette and menus | 14 | – | 23, 42 | 14 | 67 | – | – | 64 | – | 23, 24 |
+| Dialogs and notices | 33 | – | 02, 23, 34, 35 | – | 01, 02 | – | – | 64 | 01, 33 | 23, 63, 66 |
 
 ---
 
@@ -225,12 +228,13 @@ The numbers are those of the register; a dash means that nothing was found. UX-2
 
 | Piece | What it does | Used by |
 |---|---|---|
-| `src/lib/dialog.ts` | `modal`, `layer`: focus in, kept, given back. `offButtons`: a notice never covers the buttons of the window in front | composer, settings, palette, event window and editor, link confirmation, questions, notices |
+| `src/lib/dialog.ts` | `modal`, `layer`: focus in, kept, given back. `offButtons`: a notice never covers the window in front, and Tab reaches it | composer, settings, palette, event window and editor, link confirmation, questions, notices |
 | `app.ask()` + `Confirm.svelte` | the only way to ask a question; `tests/dialogs.test.ts` forbids `confirm()`, `alert()` and `prompt()` | removals, secrets, unsaved changes, events |
-| `src/lib/keys.ts` | `press()`: whether a key is for the app, alone or with Ctrl; follows Super | every handler of keys |
+| `src/lib/keys.ts` | `press()`: whether a key is for the app, alone or with Ctrl; follows Super, knows `Shift+Tab` | every handler of keys |
 | `src/lib/aistate.ts`, `AiSetup.svelte` | the four states of the assistant, and what to do in each | assistant, composer, “Sort with AI”, settings |
 | `src/lib/mailstyle.ts` | the colors of an email in the dark theme, by role | received mail |
 | `src/lib/ink.ts`, `app.markOf()` | what can be read on any color; the color of an account | rail, settings, list, calendar |
+| `src/lib/zoom.ts` | sizes, and how far a window has room | whole app |
 | `t("verb\|Archive")` | one English word with two translations | buttons and menus |
 
 ### Design system
@@ -244,7 +248,9 @@ The numbers are those of the register; a dash means that nothing was found. UX-2
 
 - New command `ai_status`: for each saved provider, whether it can work and why not. It runs nothing, and answers only for saved providers, so that a page cannot ask about files of the computer.
 - `get_config` no longer sends `aiAuto`, which nothing uses.
-- Mail, calendar, cache, configuration and sending are as they were.
+- New command `undo_move`: puts back messages just moved, at most 100, found by Message-ID in the folder they went to.
+- One more permission for the page: `core:webview:allow-set-webview-zoom`.
+- Calendar, configuration, sending and the rest of mail are as they were.
 
 ---
 
@@ -259,16 +265,16 @@ WCAG 2.2, levels A and AA, for the criteria that concern this app.
 | 1.3.5 Identify input purpose | AA | UX-62 | met |
 | 1.4.1 Use of color | A | met | met: unread, category and account are also said in words |
 | 1.4.3 Contrast | AA | 95 texts, worst 2.03:1 | met. In the light theme an email keeps the colors of its sender |
-| 1.4.4 Resize text | AA | not met | **open**, UX-51 |
+| 1.4.4 Resize text | AA | not met | met in a window of 1880×1120 or more, up to 200 %; a smaller one has less room (UX-51) |
 | 1.4.10 Reflow | AA | UX-18, UX-43, UX-36 | nothing cut or out of reach in the smallest window, 940×560. Not evaluated at 320 px: the window cannot be that narrow |
-| 1.4.11 Non-text contrast | AA | UX-47, UX-52 | **open** for the edge of the fields; boxes, radio buttons and focus ring 4.8:1 or more |
-| 2.1.1 Keyboard | A | UX-24, UX-30, UX-49 | met, except “Close” on a notice (UX-63) |
+| 1.4.11 Non-text contrast | AA | UX-47, UX-52 | met: fields 3:1 or more, boxes, radio buttons and focus ring 4.8:1 or more |
+| 2.1.1 Keyboard | A | UX-24, UX-30, UX-49, UX-63 | met |
 | 2.1.2 No keyboard trap | A | met | met: Esc leaves every window |
 | 2.1.4 Character key shortcuts | A | UX-05, UX-32 | met |
 | 2.2.1 Timing | A | notices went away with no way to keep them | met: they stay while the pointer or the focus is on them, and errors are kept in the diagnostics |
-| 2.4.3 Focus order | A | UX-23, UX-25 | met |
+| 2.4.3 Focus order | A | UX-23, UX-25, UX-66 | met |
 | 2.4.7 Focus visible | AA | UX-46 | met |
-| 2.4.11 Focus not obscured | AA | UX-34 | met, except the last entries of the palette (UX-64) |
+| 2.4.11 Focus not obscured | AA | UX-34, UX-64 | met |
 | 2.5.3 Label in name | A | met | met |
 | 2.5.7 Dragging | AA | met: files are dropped or chosen | met |
 | 2.5.8 Target size | AA | 24 controls | met, except the events of the month (UX-65) |
@@ -305,7 +311,7 @@ With the assistant open the message never has less than 480 px: first the sideba
 | Find an old message | The list stopped at the first page if a message was open | It goes on, and keeps its place when new mail arrives |
 | Read without a connection | Saved mail disappeared from “All Inboxes” | It stays, and the list says that it is not up to date |
 | Write and send | The recipient had to be pasted; two presses sent twice; secrets left without a question | Typed; sent once; a question before a key or a token leaves |
-| Put mail in order | `E` could archive another message; submenus only with the mouse | The chosen message; every menu with the keyboard |
+| Put mail in order | `E` could archive another message; submenus only with the mouse; a mistake was repaired from the other folder | The chosen message; every menu with the keyboard; “Undo” |
 | Set up the assistant | Find “Intelligence” in the settings, with nothing pointing there | “Assistant” explains and leads there; a program already installed is added with one click |
 | Understand why the assistant fails | A failed request, then the raw error | The state before asking; the reason, “Try again”, “Settings” |
 | Change or delete an event | `Enter` saved it unseen, `Del` deleted it at once | `Enter` opens it, `Del` asks |
@@ -317,16 +323,11 @@ Nothing is done automatically that was not before: every added step is a questio
 
 ## 11. Remaining problems and proposals
 
-| ID | Severity | What remains | Proposal |
+| ID | Severity | What remains | Why |
 |---|---|---|---|
-| **UX-50** | Medium | Message list, reader · undo. Archive and delete have no “Undo”. The message can be taken back from Archive or Trash. | A notice with “Undo” for a few seconds |
-| **UX-51** | Medium | Whole app · size of the text. The app has no zoom of its own: text grows only with the scale of the desktop. The layout holds down to 940×560 px, that is, a 1880×1120 window at 200 %. | `Ctrl` with `+`, `-` and `0`: Tauri has it (`zoomHotkeysEnabled`), but it needs one more permission in the capabilities |
-| **UX-52** | Medium | Fields · edge. The edge now shows in both themes, at about 1.5:1; WCAG asks 3:1 where nothing else marks the field. A label stands beside each field, and the focus ring has 5:1. | A stronger edge, for everyone or with `prefers-contrast: more`: it changes the look of every form |
-| **UX-63** | Low | Notices · “Close” with a window open. Tab does not reach it. The notice is announced and goes away by itself. | `Esc` closes the notice first |
-| **UX-64** | Low | Command palette · notices. An error can cover the last entries for up to 9 seconds. | Notices beside the palette |
-| **UX-65** | Low | Calendar · events of the month. They are 19 px high, so that four fit in a day. The day view has them large. | Kept on purpose |
+| **UX-65** | Low | Calendar · events of the month. They are 19 px high, so that four fit in a day. | Kept on purpose: the day view has them large |
 
-Suggested next, in this order: a session with Orca and one with two or three people who do not know the app; “Undo” after archive and delete; zoom of the text; a try on macOS.
+Suggested next, in this order: a session with Orca and one with two or three people who do not know the app; “Undo” on a Gmail account; a try on macOS.
 
 ---
 
@@ -334,11 +335,11 @@ Suggested next, in this order: a session with Orca and one with two or three peo
 
 | | Result |
 |---|---|
-| `npm run test:ui` (new) | 288 of 288. On 0.4.0: 77 pass, 211 fail, partly because they look for things that 0.4.0 does not have |
-| `npm test` | 35 of 35; 27 are new |
-| `cargo test` | 81 pass; 9 need mail servers, AI programs, real calendars or a screen, and were not run |
+| `npm run test:ui` (new) | 296 of 296. On 0.4.0: 57 pass, 239 fail, partly because they look for things that 0.4.0 does not have |
+| `npm test` | 39 of 39; 31 are new |
+| `cargo test` | 81 pass; 9 need mail servers, AI programs, real calendars or a screen: of these, the one for moving mail was run, on Dovecot |
 | `npm run check` | no errors, no warnings |
-| axe-core 4.14.1, 102 screens | UX-65, and the right-click menus outside the landmarks, as pop-up menus are |
+| axe-core 4.14.1, 102 screens, before UX-50 to UX-52, UX-63, UX-64, UX-66 and UX-67 were fixed | UX-65, and the right-click menus outside the landmarks, as pop-up menus are |
 | Real app, isolated | every check of section 2 as expected; no error in the page |
 
 No test was removed or made weaker. For the visual side the tests read the pixels of the window (white areas, color of the card, what changes when Super is pressed) and compare no images: fonts and engine differ from one computer to another. `node tests/ui/shots.mjs` photographs every screen for a comparison by eye.
@@ -347,19 +348,19 @@ No test was removed or made weaker. For the visual side the tests read the pixel
 
 ## 13. Found and resolved
 
-| Severity | Found | Fixed | Open | Kept on purpose |
-|---|---|---|---|---|
-| Critical | 3 | 3 | – | – |
-| High | 21 | 21 | – | – |
-| Medium | 28 | 25 | 3 | – |
-| Low | 13 | 10 | 2 | 1 |
-| **Total** | **65** | **59** | **5** | **1** |
+| Severity | Found | Fixed | Kept on purpose |
+|---|---|---|---|
+| Critical | 3 | 3 | – |
+| High | 21 | 21 | – |
+| Medium | 29 | 29 | – |
+| Low | 14 | 13 | 1 |
+| **Total** | **67** | **66** | **1** |
 
 | Kind | Found | Fixed |
 |---|---|---|
-| Accessibility | 18 | 14 |
-| Functional bug | 17 | 17 |
-| Usability | 16 | 15 |
-| Visual | 12 | 11 |
+| Accessibility | 19 | 18 |
+| Functional bug | 18 | 18 |
+| Usability | 16 | 16 |
+| Visual | 12 | 12 |
 | Performance | 1 | 1 |
 | Workflow | 1 | 1 |

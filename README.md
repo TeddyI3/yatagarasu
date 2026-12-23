@@ -136,6 +136,8 @@ content.
 | `↑ ↓` or `j k` · `Home` `End` | Previous/next message · first/last loaded |
 | `Space` / `Shift+Space` | Scroll the open message, from the list too |
 | `Del` · `e` · `u` · `l` | Trash · Archive · Read/unread · Flag |
+| `Ctrl+Z` | Undo the last archive, delete or move, while its notice is on screen |
+| `Ctrl++` `Ctrl+-` `Ctrl+0` | Larger, smaller, normal size (80–200 %, as far as the window has room) |
 | `Ctrl+P` | Export the message as PDF |
 | `Ctrl+Enter` / `Ctrl+S` | Send / Save draft (in the composer) |
 | `t` · `d` · `w` · `m` · `← →` | Today · Day · Week · Month · Previous/next (in the calendar) |

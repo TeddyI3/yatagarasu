@@ -334,6 +334,9 @@ export const api = {
   /** moves several messages of one folder (multi-selection) */
   moveMessages: (account: string, folder: string, uids: number[], target: string) =>
     invoke<void>("move_messages", { account, folder, uids, target }),
+  /** puts back in `folder` the messages with these Message-IDs, just moved to `target`; how many were found */
+  undoMove: (account: string, folder: string, target: string, ids: string[]) =>
+    invoke<number>("undo_move", { account, folder, target, ids }),
   deleteMessage: (account: string, folder: string, uid: number) =>
     invoke<void>("delete_message", { account, folder, uid }),
   saveAttachment: (account: string, folder: string, uid: number, index: number) =>

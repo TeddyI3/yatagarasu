@@ -1447,6 +1447,42 @@ pub fn move_messages(s: &mut Imap, folder: &str, uids: &[u32], target: &str) -> 
     Ok(())
 }
 
+/// Puts back messages just moved from `to` into `from` ("Undo"). Moved, they have
+/// another UID: they are found by Message-ID, and of several copies the last to
+/// arrive is the one. Returns the UIDs that left `from` and how many were found.
+pub fn undo_move(s: &mut Imap, from: &str, to: &str, ids: &[String], known: &Roles) -> Result<(Vec<u32>, usize), String> {
+    imap_safe(from)?;
+    imap_safe(to)?;
+    // real SELECT: the folder just modified must be read again
+    s.select(from)?;
+    let mut uids = Vec::new();
+    for id in ids {
+        let id = imap_safe(id)?.trim().trim_matches(['<', '>']);
+        if id.is_empty() {
+            continue;
+        }
+        // Gmail reads every header one by one, but has an index of its own
+        let query = if s.caps.gmail {
+            format!("X-GM-RAW {}", quote(&format!("rfc822msgid:{id}")))
+        } else {
+            format!("HEADER Message-ID {}", quote(&format!("<{id}>")))
+        };
+        uids.extend(s.uid_search(query).map_err(err)?.into_iter().max());
+    }
+    uids.sort_unstable();
+    uids.dedup();
+    let found = uids.len();
+    // on Gmail everything is always in "All Mail": a copy gives the label back, nothing has to leave
+    if s.caps.gmail && known.all.as_deref() == Some(from) {
+        for chunk in uids.chunks(UID_CHUNK) {
+            s.uid_copy(uid_set(chunk), quote(to)).map_err(err)?;
+        }
+        return Ok((Vec::new(), found));
+    }
+    move_messages(s, from, &uids, to)?;
+    Ok((uids, found))
+}
+
 /// Folder to archive into: if the server has none (neither `\Archive` nor
 /// `\All`) it is created next to the other special folders. Returns the updated tree.
 pub fn ensure_archive(s: &mut Imap) -> Result<Vec<Folder>, String> {

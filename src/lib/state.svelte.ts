@@ -19,6 +19,7 @@ import { isColor } from "./colors";
 import { inkOn } from "./ink";
 import { getMotion } from "./motion";
 import { parseSidebar, toggleFolded, toggleMini, withScope, SIDEBAR_KEY, type SidebarPrefs } from "./sidebar";
+import { nextZoom, parseZoom } from "./zoom";
 import { aiReport, type ProviderStatus } from "./aistate";
 
 export interface PendingLink {
@@ -122,6 +123,17 @@ export interface Question {
   danger?: boolean;
 }
 
+/** Messages moved together, for "Undo". */
+interface Move {
+  account: string;
+  folder: string;
+  target: string;
+  /** Message-IDs: the UID is another one in the new folder */
+  ids: (string | null | undefined)[];
+}
+/** as MAX_UNDO in lib.rs */
+const MAX_UNDO = 100;
+
 /** most messages in one PDF: each one is laid out in the page before printing */
 const MAX_PDF = 50;
 
@@ -190,7 +202,12 @@ class AppState {
   /** visible texts of the links of the open message (href -> labels) */
   linkLabels = $state.raw(new Map<string, string[]>());
   pendingLink = $state<PendingLink | null>(null);
-  toast = $state<{ text: string; kind: "info" | "error" } | null>(null);
+  toast = $state<{ text: string; kind: "info" | "error"; undo?: () => void } | null>(null);
+  /** size of the interface chosen, and the largest this window has room for (zoom.ts) */
+  zoom = $state(parseZoom(localStorage.getItem("zoom")));
+  zoomRoom = $state(2);
+  /** a PDF is laid out and printed at 100% */
+  private printing = $state(false);
   /** Shortcuts of a letter alone (E, U, J…): who dictates, or hits keys by mistake, can turn them off (WCAG 2.1.4). */
   letters = $state(localStorage.getItem("letters") !== "off");
   /** question on screen (Confirm.svelte) */
@@ -333,6 +350,19 @@ class AppState {
     if (!makeRoom || this.sidebar.mini) this.saveSidebar(toggleMini(this.sidebar));
   }
 
+  /** The size on screen: the one chosen, or less if the window is small. */
+  get zoomNow() {
+    return this.printing ? 1 : Math.min(this.zoom, this.zoomRoom);
+  }
+  /** 1: larger, -1: smaller, 0: as designed. */
+  setZoom(dir: 1 | -1 | 0) {
+    const to = dir ? nextZoom(this.zoomNow, dir) : 1;
+    if (to && to > this.zoomRoom) return this.notify(t("{0}%: this window has no room for more. Make it larger first.", Math.round(this.zoomNow * 100)));
+    if (to) this.zoom = to;
+    localStorage.setItem("zoom", String(this.zoom));
+    this.notify(t("Zoom {0}%", Math.round(this.zoomNow * 100)));
+  }
+
   setLetters(on: boolean) {
     this.letters = on;
     localStorage.setItem("letters", on ? "on" : "off");
@@ -438,15 +468,15 @@ class AppState {
     });
   }
 
-  notify(text: string, kind: "info" | "error" = "info") {
+  notify(text: string, kind: "info" | "error" = "info", undo?: () => void) {
     if (kind === "error") this.logError(text);
-    this.toast = { text, kind };
+    this.toast = { text, kind, undo };
     this.holdToast(false);
   }
   /** `on`: the message stays, because the pointer or the focus is on it. */
   holdToast(on: boolean) {
     clearTimeout(this.toastTimer);
-    if (!on) this.toastTimer = setTimeout(() => (this.toast = null), this.toast?.kind === "error" ? 9000 : 3500);
+    if (!on) this.toastTimer = setTimeout(() => (this.toast = null), this.toast?.kind === "error" ? 9000 : this.toast?.undo ? 8000 : 3500);
   }
 
   logError(text: string) {
@@ -1124,7 +1154,33 @@ class AppState {
       this.total += back.length;
       return this.notify(errorText(failed[0].e), "error");
     }
-    this.notify(done);
+    this.notifyMoved(done, groups.map((g) => ({ account: g.account, folder: g.folder, target: targetOf(g.items[0]), ids: g.items.map((m) => m.messageId) })));
+  }
+
+  /** Says what was moved, with "Undo" if every message can be found again. */
+  private notifyMoved(done: string, moves: Move[], reopen = false) {
+    const ids = moves.flatMap((m) => m.ids);
+    const can = ids.length <= MAX_UNDO && ids.every(Boolean);
+    this.notify(done, "info", can ? () => this.undoMoves(moves, reopen) : undefined);
+  }
+
+  /** `reopen`: the message was open when it was moved, and opens again. */
+  private async undoMoves(moves: Move[], reopen: boolean) {
+    this.toast = null;
+    const res = await Promise.allSettled(moves.map((m) => api.undoMove(m.account, m.folder, m.target, m.ids as string[])));
+    await this.loadMessages(true);
+    for (const m of moves) for (const path of [m.folder, m.target]) this.refreshUnread(m.account, path);
+    const failed = res.find((r) => r.status === "rejected");
+    if (failed) return this.notify(errorText(failed.reason), "error");
+    const wanted = moves.reduce((n, m) => n + m.ids.length, 0);
+    const found = res.reduce((n, r) => n + (r.status === "fulfilled" ? r.value : 0), 0);
+    if (found < wanted) return this.notify(tn("{0} message was no longer there", "{0} messages were no longer there", wanted - found), "error");
+    if (reopen) {
+      const [{ account, folder, ids }] = moves;
+      const back = this.messages.find((m) => m.account === account && m.folder === folder && m.messageId === ids[0]);
+      if (back) this.select(back);
+    }
+    this.notify(tn("{0} message put back", "{0} messages put back", found));
   }
 
   // ---------- export ----------
@@ -1150,7 +1206,9 @@ class AppState {
       const day = first.date ? new Date(first.date * 1000).toLocaleDateString("sv") + " " : "";
       const name = full.length === 1 ? `${day}${first.subject || t("message")}` : `${this.viewTitle} – ${tn("{0} message", "{0} messages", full.length)}`;
       const { printToPdf } = await import("./print");
-      const path = await printToPdf(full, name);
+      this.printing = true;
+      await tick(); // App.svelte sets the zoom
+      const path = await printToPdf(full, name).finally(() => (this.printing = false));
       if (path) this.notify(t("Saved in {0}", path));
     } catch (e) {
       this.notify(errorText(e), "error");
@@ -1239,6 +1297,8 @@ class AppState {
     const key = msgKey(m);
     const idx = this.messages.findIndex((x) => msgKey(x) === key);
     const removed = this.messages[idx];
+    const wasOpen = this.selected === key;
+    const messageId = (removed ?? this.thread.find((x) => msgKey(x) === key) ?? (this.message && msgKey(this.message) === key ? this.message : null))?.messageId;
     this.messages = this.messages.filter((x) => msgKey(x) !== key);
     // a message opened from the conversation may not be in the list
     if (removed) this.total--;
@@ -1250,7 +1310,7 @@ class AppState {
     }
     try {
       await api.moveMessage(m.account, m.folder, m.uid, target);
-      this.notify(done ?? t("Moved to “{0}”", this.folderOf(m.account, target)?.name ?? target));
+      this.notifyMoved(done ?? t("Moved to “{0}”", this.folderOf(m.account, target)?.name ?? target), [{ account: m.account, folder: m.folder, target, ids: [messageId] }], wasOpen);
     } catch (e) {
       if (removed) {
         this.messages = [...this.messages.slice(0, idx), removed, ...this.messages.slice(idx)];

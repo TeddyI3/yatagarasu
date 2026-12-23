@@ -372,5 +372,23 @@ fn e2e_bulk() {
     assert_eq!(count(&mut s, "Projects", "ALL"), 5);
     assert!(mail::move_messages(&mut s, "INBOX", &rest, "Bad\r\nA1 DELETE INBOX").is_err(), "target validated");
     assert_eq!(count(&mut s, "INBOX", "ALL"), n - odd.len() - 5);
+
+    // undo: back by Message-ID; an older copy already there stays
+    let roles = mail::Roles::default();
+    s.append("Trash", b"Message-ID: <bulk1@x>\r\nSubject: older copy\r\n\r\nold\r\n").finish().unwrap();
+    let inbox = count(&mut s, "INBOX", "ALL");
+    // uids[1], [3], [5]… up to [9] went to Projects: back they come
+    let ids: Vec<String> = [1, 3, 5, 7, 9].iter().map(|i| format!("bulk{i}@x")).collect();
+    let (gone, found) = mail::undo_move(&mut s, "Projects", "INBOX", &ids, &roles).expect("undo");
+    assert_eq!((gone.len(), found), (5, 5));
+    assert_eq!(count(&mut s, "Projects", "ALL"), 0);
+    assert_eq!(count(&mut s, "INBOX", "ALL"), inbox + 5);
+    // of two copies in the Trash, the one that arrived last
+    let last = *s.uid_search("HEADER Message-ID \"<bulk1@x>\"").unwrap().iter().max().unwrap();
+    mail::move_messages(&mut s, "INBOX", &[last], "Trash").unwrap();
+    assert_eq!(mail::undo_move(&mut s, "Trash", "INBOX", &["bulk1@x".into()], &roles).unwrap().1, 1);
+    assert_eq!(count(&mut s, "Trash", "SUBJECT \"older copy\""), 1);
+    assert_eq!(mail::undo_move(&mut s, "Trash", "INBOX", &["gone@x".into()], &roles).unwrap().1, 0);
+    assert!(mail::undo_move(&mut s, "Trash", "INBOX", &["a@x\r\nA1 LOGOUT".into()], &roles).is_err(), "ids validated");
     let _ = s.logout();
 }

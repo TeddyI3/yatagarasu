@@ -884,6 +884,29 @@ async fn move_messages(app: AppHandle, account: String, folder: String, uids: Ve
     .await
 }
 
+/// "Undo" can put back at most as many: each one is a search on the server.
+const MAX_UNDO: usize = 100;
+
+/// Puts back messages just moved from `target` into `folder`; returns how many were found.
+#[tauri::command]
+async fn undo_move(app: AppHandle, account: String, folder: String, target: String, ids: Vec<String>) -> Res<usize> {
+    if ids.len() > MAX_UNDO {
+        return Err(tr!("Too many messages selected (at most {0})", MAX_UNDO));
+    }
+    blocking(move || {
+        let roles = roles(&app, &account);
+        let (gone, found) = imap(&app).with(&account, |s| mail::undo_move(s, &target, &folder, &ids, &roles))?;
+        let cache = mail_cache(&app);
+        let open = app.state::<OpenMessages>();
+        for uid in gone {
+            cache.remove(&account, &target, uid);
+            open.forget(&account, &target, uid);
+        }
+        Ok(found)
+    })
+    .await
+}
+
 /// "Mark all as read" from the folder menu.
 #[tauri::command]
 async fn mark_folder_read(app: AppHandle, account: String, folder: String) -> Res<()> {
@@ -1219,6 +1242,7 @@ pub fn run() {
             mark_folder_read,
             move_message,
             move_messages,
+            undo_move,
             export::export_eml,
             export::export_eml_many,
             export::export_pdf,

@@ -143,6 +143,16 @@ export const toggles = () =>
     .filter(([e, r]) => !e.disabled && document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === e)
     .map(([e, { x, y, width, height }]) => ({ name: `${e.getAttribute("aria-label") || e.closest("label")?.innerText.trim().split("\n")[0]} (${e.type}, ${e.checked ? "on" : "off"})`, x, y, width, height }));
 
+/** The fields in view that have an edge of their own, and where they are: for `edgeless`. The composer's rows are lines with a label. */
+export const fields = () => {
+  const front = [...document.querySelectorAll("[role=dialog], [role=alertdialog]")].at(-1) ?? document;
+  return [...front.querySelectorAll(".field, .sfield, select.provider, .panel .composer")]
+    .map((e) => [e, e.getBoundingClientRect()])
+    // whole in view, not half scrolled away, and without the focus, which draws its own edge
+    .filter(([e, r]) => !e.disabled && !e.contains(document.activeElement) && [r.y + 3, r.y + r.height - 3].every((y) => e.contains(document.elementFromPoint(r.x + r.width / 2, y))))
+    .map(([e, { x, y, width, height }]) => ({ name: e.getAttribute("aria-label") || e.closest("label")?.innerText.trim().split("\n")[0] || e.className, x, y, width, height }));
+};
+
 /** What sticks out of the window with no way to scroll to it: the page itself, dialogs and menus, controls. */
 export const outside = () => {
   const found = [];
@@ -240,6 +250,16 @@ export function faint(image, boxes) {
     const left = Math.round(x), line = Math.round(y + height / 2);
     const ground = color(left - 5, line);
     const best = Math.max(...Array.from({ length: Math.round(width) + 4 }, (_, i) => contrast(color(left - 2 + i, line), ground)));
+    return best < 3 ? [`${name}: ${best.toFixed(2)}`] : [];
+  });
+}
+
+/** Of the `fields`, those whose left edge is under 3:1 against what is outside, or against the field itself (WCAG 2.2, 1.4.11). */
+export function edgeless(image, boxes) {
+  const color = (x, y) => parseColor(`rgb(${image.at(x, y).join(", ")})`);
+  return boxes.flatMap(({ name, x, y, height }) => {
+    const left = Math.round(x), line = Math.round(y + height / 2);
+    const best = Math.max(...[-1, 0, 1].map((i) => Math.min(contrast(color(left + i, line), color(left - 4, line)), contrast(color(left + i, line), color(left + 4, line)))));
     return best < 3 ? [`${name}: ${best.toFixed(2)}`] : [];
   });
 }

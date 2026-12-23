@@ -2,11 +2,14 @@
 // The focus goes in when one opens, stays in while it is there, and goes back
 // where it was when it closes.
 import { tick } from "svelte";
+import { isTab } from "./keys";
 
 /** open windows, the one in front last */
 const stack: HTMLElement[] = [];
 /** to call when the one in front changes */
 const onChange = new Set<() => void>();
+/** notices on screen: Tab reaches them from a window too, after its own controls */
+const notices = new Set<HTMLElement>();
 /** last thing focused in the app itself: where to go back from a window opened by another one that is gone */
 let home: HTMLElement | null = null;
 
@@ -42,18 +45,21 @@ export function layer(node: HTMLElement) {
   };
 }
 
-/** Action: like `layer`, and Tab goes round inside the window. */
+/** Action: like `layer`, and Tab goes round inside the window and the notices over it. */
 export function modal(node: HTMLElement) {
   const { destroy } = layer(node);
   const onKey = (e: KeyboardEvent) => {
-    if (e.key !== "Tab" || !inFront(node)) return;
-    const all = stops(node);
+    if (!isTab(e) || !inFront(node)) return;
+    const own = stops(node);
+    const all = [...own, ...[...notices].flatMap(stops)];
     if (!all.length) return e.preventDefault();
-    const at = document.activeElement;
-    const edge = e.shiftKey ? all[0] : all[all.length - 1];
+    const at = document.activeElement as HTMLElement;
+    const edge = e.shiftKey ? own[0] : own[own.length - 1];
     if (at !== edge && at !== node && node.contains(at)) return;
     e.preventDefault();
-    all[e.shiftKey ? all.length - 1 : 0].focus();
+    const i = all.indexOf(at);
+    const to = i < 0 ? (e.shiftKey ? all.length - 1 : 0) : i + (e.shiftKey ? -1 : 1);
+    all[(to + all.length) % all.length].focus();
   };
   window.addEventListener("keydown", onKey, true);
   return {
@@ -66,10 +72,19 @@ export function modal(node: HTMLElement) {
 
 /**
  * Action, for a message fixed at the bottom of the screen: where it would cover the buttons at the
- * foot of the window in front, it goes just above them, and follows as that window changes.
+ * foot of the window in front, it goes just above them, and follows as that window changes. A
+ * window without them can keep clear of it: `--notice` is the room it takes at the bottom.
  */
 export function offButtons(node: HTMLElement) {
   let front: HTMLElement | undefined;
+  /** what had the focus before it came in here */
+  let back: HTMLElement | null = null;
+  const onFocus = (e: FocusEvent) => {
+    if (e.relatedTarget instanceof HTMLElement && !node.contains(e.relatedTarget)) back = e.relatedTarget;
+  };
+  notices.add(node);
+  node.addEventListener("focusin", onFocus);
+  const root = document.documentElement.style;
   const sizes = new ResizeObserver(() => place());
   function place() {
     if (front !== stack[stack.length - 1]) {
@@ -78,6 +93,7 @@ export function offButtons(node: HTMLElement) {
       if (front) sizes.observe(front);
     }
     node.style.bottom = "";
+    root.setProperty("--notice", `${node.offsetHeight + 30}px`);
     const foot = front?.querySelector("footer")?.getBoundingClientRect();
     const own = node.getBoundingClientRect();
     const near = 12;
@@ -90,6 +106,14 @@ export function offButtons(node: HTMLElement) {
   return {
     destroy() {
       sizes.disconnect();
+      notices.delete(node);
+      root.removeProperty("--notice");
+      node.removeEventListener("focusin", onFocus);
+      if (back)
+        tick().then(() => {
+          if (document.activeElement && document.activeElement !== document.body) return;
+          (back?.isConnected ? back : stack[stack.length - 1])?.focus({ preventScroll: true });
+        });
       onChange.delete(place);
       window.removeEventListener("resize", place);
     },

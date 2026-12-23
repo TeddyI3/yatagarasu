@@ -439,7 +439,7 @@
     padding: 6px 6px 6px 12px;
     border-radius: 18px;
     background: var(--bg-elevated);
-    box-shadow: 0 0 0 0.5px var(--separator-strong);
+    box-shadow: 0 0 0 1px var(--field-edge);
   }
   textarea {
     flex: 1;

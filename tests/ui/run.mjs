@@ -7,7 +7,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { after, before, describe, it } from "node:test";
 import { bench, missing, out } from "./bench.mjs";
 import { KEY } from "./driver.mjs";
-import { cut, decode, faint, lightAreas, nameless, outside, texts, tiny, toggles, tooSmall } from "./probes.mjs";
+import { cut, decode, edgeless, faint, fields, lightAreas, nameless, outside, texts, tiny, toggles, tooSmall } from "./probes.mjs";
 import { read, scenes } from "./scenes.mjs";
 
 const absent = missing();
@@ -119,7 +119,10 @@ describe("the interface", { concurrency: WINDOWS * 2, skip }, () => {
         assert.deepEqual(await b.js(cut), [], "text cut");
         assert.deepEqual(await b.js(tooSmall), [], "small and close to another one");
         const boxes = await b.js(toggles);
-        if (boxes.length) assert.deepEqual(faint(decode(await b.shot()), boxes), [], "boxes that can hardly be seen");
+        const edges = await b.js(fields);
+        const image = boxes.length || edges.length ? decode(await b.shot()) : null;
+        assert.deepEqual(faint(image, boxes), [], "boxes that can hardly be seen");
+        assert.deepEqual(edgeless(image, edges), [], "fields without an edge");
       });
     }
     ui(`${name}: Italian fits`, "dark", async (b) => {
@@ -532,6 +535,10 @@ describe("the interface", { concurrency: WINDOWS * 2, skip }, () => {
         await b.keys(KEY.tab);
         assert.equal(await inside(), true, `after ${i + 1} Tab`);
       }
+      for (let i = 0; i < 20; i++) {
+        await b.keys(KEY.shift, KEY.tab);
+        assert.equal(await inside(), true, `after ${i + 1} Shift+Tab`);
+      }
       await b.keys(KEY.esc);
       await goes(b, "[role=dialog][aria-modal=true]");
       assert.equal(await focused(b), before, "focus back where it was");
@@ -900,6 +907,108 @@ describe("the interface", { concurrency: WINDOWS * 2, skip }, () => {
       assert.equal(await b.js(() => document.querySelector("[role=dialog] footer").querySelectorAll("button").length > 0), true);
     }
   });
+  ui("a notice does not cover the palette", "light", async (b) => {
+    await b.resize(940, 560);
+    await b.load("offline=all");
+    await read()(b);
+    await ctrl(b, "k");
+    await appears(b, ".palette .item");
+    // behind the window the mouse does not get there: a refresh that was under way
+    await b.js(() => [...document.querySelectorAll(".rail button")].find((e) => e.getAttribute("aria-label") === "Refresh").click());
+    await appears(b, ".toast");
+    await b.settle();
+    const [end, start] = await b.js(() => [document.querySelector(".palette").getBoundingClientRect().bottom, document.querySelector(".toast").getBoundingClientRect().top]);
+    assert.ok(end <= start, `the palette ends at ${end}, the notice starts at ${start}`);
+    await b.keys(KEY.up);
+    await b.settle();
+    assert.ok(await b.js(() => {
+      const r = document.querySelector(".palette .item.on").getBoundingClientRect();
+      return document.elementFromPoint(r.x + 40, r.y + r.height / 2)?.closest(".item.on");
+    }), "the last entry can be reached");
+    assert.equal(await b.js(() => document.querySelector(".palette .item.on") === [...document.querySelectorAll(".palette .item")].at(-1)), true, "a mouse that is still does not take the choice");
+  });
+
+  // ---------- undo ----------
+  const subjects = (b) => b.js(() => window.__mock.box("acc1", "INBOX").map((m) => m.messageId));
+  for (const [how, undo] of [["the button", (b) => b.click(".toast .undo")], ["Ctrl+Z", (b) => ctrl(b, "z")]]) {
+    ui(`an archived message comes back, and opens again: ${how}`, "dark", async (b) => {
+      await b.load("accounts=1");
+      const before = await subjects(b);
+      await read(3)(b);
+      const title = await text(b, ".reader h1, .reader h2");
+      await b.keys("e");
+      await appears(b, ".toast .undo");
+      assert.equal((await subjects(b)).length, before.length - 1);
+      await b.settle();
+      await undo(b);
+      await b.until(() => /1 message put back/.test(document.querySelector(".toast")?.innerText ?? ""));
+      assert.deepEqual(await subjects(b), before);
+      assert.deepEqual(await calls(b, "undo_move"), [{ account: "acc1", folder: "INBOX", target: "Archive", ids: ["acc1-INBOX-2@mock"] }]);
+      await b.until((s) => document.querySelector(".reader h1, .reader h2")?.innerText === s, title);
+      assert.equal(await b.js(() => [...document.querySelectorAll(".list .item")].findIndex((e) => e.getAttribute("aria-selected") === "true")), 2, "in its place");
+    });
+  }
+  ui("several deleted messages, of two accounts, come back", "light", async (b) => {
+    await b.load();
+    const count = () => b.js(() => ["acc1", "acc2"].map((a) => window.__mock.box(a, "INBOX").length));
+    const before = await count();
+    await b.click(".list .item:nth-of-type(1)");
+    await b.click(".list .item:nth-of-type(5)", { holding: KEY.shift });
+    await b.keys(KEY.del);
+    await appears(b, ".toast .undo");
+    assert.equal((await count()).reduce((x, y) => x + y), before.reduce((x, y) => x + y) - 5);
+    await ctrl(b, "z");
+    await b.until(() => /5 messages put back/.test(document.querySelector(".toast")?.innerText ?? ""));
+    assert.deepEqual(await count(), before);
+  });
+  ui("“Undo” says when a message is no longer there, and is not offered without a way to find it", "dark", async (b) => {
+    await b.load("accounts=1");
+    await read(2)(b);
+    await b.keys("e");
+    await appears(b, ".toast .undo");
+    await b.js(() => void (window.__mock.boxes["acc1\0Archive"] = []));
+    await ctrl(b, "z");
+    await b.until(() => /1 message was no longer there/.test(document.querySelector(".toast.error")?.innerText ?? ""));
+    await b.load("accounts=1");
+    await b.js(() => window.__mock.box("acc1", "INBOX").forEach((m) => (m.messageId = null)));
+    await press(b, "Refresh", ".rail");
+    await b.until(() => window.__calls.filter(([n]) => n === "list_messages").length > 1);
+    await b.settle();
+    await read(2)(b);
+    await b.keys("e");
+    await b.until(() => /Archived/.test(document.querySelector(".toast")?.innerText ?? ""));
+    assert.equal(await there(b, ".toast .undo"), false);
+  });
+  // ---------- zoom ----------
+  ui("Ctrl with +, - and 0: larger, smaller, as before, and it is remembered", "dark", async (b) => {
+    const zoom = (z) => b.until((v) => window.__mock.zoom === v, z);
+    await b.resize(1320, 840);
+    await b.load();
+    for (const [key, to] of [["+", 1.1], ["=", 1.25], ["-", 1.1], ["0", 1], ["-", 0.9]]) {
+      await ctrl(b, key);
+      await zoom(to);
+    }
+    assert.match(await text(b, ".toast"), /90%/);
+    await b.load("reset=0");
+    await zoom(0.9);
+    // also with a window open, and from the settings
+    await settings(b, "General");
+    await ctrl(b, "0");
+    await zoom(1);
+    await press(b, "Larger", ".sheet, [role=dialog]");
+    await zoom(1.1);
+  });
+  ui("the zoom stops where the window has no more room, and comes back with it", "light", async (b) => {
+    const zoom = (z) => b.until((v) => window.__mock.zoom === v, z);
+    await b.load("ls.zoom=2");
+    await b.until(() => window.__mock.zoom > 1.3 && window.__mock.zoom < 1.45);
+    await ctrl(b, "+");
+    await b.until(() => /no room for more/.test(document.querySelector(".toast")?.innerText ?? ""));
+    await b.resize(940, 560);
+    await zoom(1);
+    await b.resize(1320, 840);
+    await b.until(() => window.__mock.zoom > 1.3);
+  });
   ui("the window of an event stays inside the app, also when it grows", "light", async (b) => {
     const inside = () => b.js(() => {
       const { top, bottom, left, right } = document.querySelector(".popover").getBoundingClientRect();
@@ -982,6 +1091,26 @@ describe("the interface, with the keyboard", { skip }, () => {
     let changed = 0;
     for (let y = 0; y < now.height; y += 2) for (let x = 0; x < now.width; x += 2) if (now.at(x, y).some((v, i) => Math.abs(v - before.at(x, y)[i]) > 8)) changed++;
     assert.equal(changed, 0, "nothing on the screen changed");
+  });
+  ui("Tab reaches a notice from the window in front, and the focus goes back there", "dark", async (b) => {
+    await b.load("accounts=1");
+    await read(2)(b);
+    await b.keys("e");
+    await appears(b, ".toast .undo");
+    await ctrl(b, "k");
+    await appears(b, ".palette .item");
+    const at = () => b.js(() => document.activeElement.getAttribute("aria-label") || document.activeElement.innerText);
+    const seen = [];
+    for (let i = 0; i < 4; i++) {
+      await b.keys(KEY.tab);
+      seen.push(await at());
+    }
+    assert.deepEqual(seen, ["Close", "Undo", "Close", "Type a command, folder, or person"]);
+    await b.keys(KEY.shift, KEY.tab);
+    assert.ok(await b.js(() => !!document.activeElement.closest(".toast")), "backwards too");
+    await b.keys(KEY.enter);
+    await goes(b, ".toast");
+    await b.until(() => document.activeElement.closest(".palette"));
   });
   ui("the ring is on the controls of a window, not around it", "dark", async (b) => {
     const ring = () => b.js(() => [document.activeElement.getAttribute("role"), getComputedStyle(document.activeElement).outlineStyle]);

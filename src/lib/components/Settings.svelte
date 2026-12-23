@@ -10,6 +10,7 @@
   import { inFront, modal } from "#lib/dialog.js";
   import { press } from "#lib/keys.js";
   import Icon from "./Icon.svelte";
+  import { ZOOMS } from "#lib/zoom.js";
   import { t } from "#lib/i18n/index.js";
 
   const firstRun = !app.accounts.some((a) => a.hasSecret);
@@ -920,6 +921,18 @@
 
         <div class="about">
           <div>
+            <b>{t("Zoom")}</b>
+            <small>{t("Size of text and buttons in the whole app. A small window has less room: make it larger to go further.")}</small>
+          </div>
+          <div class="segmented small motion" role="group" aria-label={t("Zoom")}>
+            <button aria-label={t("Smaller")} title="Ctrl+−" disabled={app.zoomNow <= ZOOMS[0]} onclick={() => app.setZoom(-1)}>−</button>
+            <button aria-label={t("{0}%, back to 100%", Math.round(app.zoomNow * 100))} title="Ctrl+0" onclick={() => app.setZoom(0)}>{Math.round(app.zoomNow * 100)}%</button>
+            <button aria-label={t("Larger")} title="Ctrl++" onclick={() => app.setZoom(1)}>+</button>
+          </div>
+        </div>
+
+        <div class="about">
+          <div>
             <b>{t("Animations")}</b>
             <small>{t("macOS style: smooth transitions for windows, menus and panels, run by the GPU. Reduced: almost no movement.")}</small>
           </div>
@@ -1512,7 +1525,7 @@
     justify-self: start;
   }
   .segmented.small button {
-    height: 22px;
+    height: 24px;
     padding: 0 12px;
     font-size: 12px;
   }

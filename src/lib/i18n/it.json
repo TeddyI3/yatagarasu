@@ -758,5 +758,17 @@
  "One-letter shortcuts": "Scorciatoie di una lettera",
  "E archives, U marks as read, J and K move… Turn them off if you dictate with your voice or press them by mistake: those with Ctrl, the arrows and Del stay.": "E archivia, U segna come letto, J e K spostano… Disattivale se detti con la voce o se le premi per sbaglio: quelle con Ctrl, le frecce e Canc restano.",
  "shortcuts|On": "Attive",
- "shortcuts|Off": "Disattivate"
+ "shortcuts|Off": "Disattivate",
+ "Undo": "Annulla",
+ "{0} message put back": "{0} messaggio rimesso al suo posto",
+ "{0} messages put back": "{0} messaggi rimessi al loro posto",
+ "{0} message was no longer there": "{0} messaggio non era più lì",
+ "{0} messages were no longer there": "{0} messaggi non erano più lì",
+ "Zoom": "Zoom",
+ "Zoom {0}%": "Zoom {0}%",
+ "Larger": "Più grande",
+ "Smaller": "Più piccolo",
+ "{0}%, back to 100%": "{0}%, torna al 100%",
+ "{0}%: this window has no room for more. Make it larger first.": "{0}%: in questa finestra non c'è posto per di più. Prima allargala.",
+ "Size of text and buttons in the whole app. A small window has less room: make it larger to go further.": "Grandezza di testo e pulsanti in tutta l'app. Una finestra piccola ha meno spazio: allargala per andare oltre."
 }

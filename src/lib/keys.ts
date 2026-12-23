@@ -9,6 +9,7 @@
 
 export interface KeyPress {
   key: string;
+  code?: string;
   ctrlKey: boolean;
   altKey: boolean;
   metaKey: boolean;
@@ -18,6 +19,9 @@ export interface KeyPress {
 const SUPER = new Set(["Super", "Meta", "OS", "Hyper"]);
 /** keys that do nothing by themselves */
 const LONE = new Set([...SUPER, "Alt", "AltGraph", "Control", "Shift", "CapsLock", "NumLock", "ScrollLock", "Fn", "FnLock", "Unidentified"]);
+
+/** Tab, also backwards: WebKitGTK gives Shift+Tab the key "Unidentified" (ISO_Left_Tab), only the code tells. */
+export const isTab = (e: { key: string; code?: string }) => e.key === "Tab" || e.code === "Tab";
 
 /** Whether Super is down, from the presses and releases seen. */
 export class HeldSuper {
@@ -43,7 +47,7 @@ export class HeldSuper {
  * any key while Alt or the window manager's key is held.
  */
 export function pressOf(e: KeyPress, mac: boolean, superHeld = false): "command" | "plain" | null {
-  if (LONE.has(e.key) || e.altKey) return null;
+  if ((LONE.has(e.key) && !isTab(e)) || e.altKey) return null;
   if (mac) return e.metaKey || e.ctrlKey ? "command" : "plain";
   if (e.metaKey || superHeld) return null;
   return e.ctrlKey ? "command" : "plain";

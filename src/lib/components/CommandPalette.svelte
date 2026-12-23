@@ -182,6 +182,14 @@
     if (i.stay) tick().then(() => input?.focus());
   }
 
+  /** Where the mouse was: when the list scrolls under a mouse that is still, the engine says it moved, and the arrows would lose their entry. */
+  let mouse: [number, number] | null = null;
+  function hover(e: MouseEvent, n: number) {
+    const moved = mouse && (mouse[0] !== e.screenX || mouse[1] !== e.screenY);
+    mouse = [e.screenX, e.screenY];
+    if (moved) active = n;
+  }
+
   function onKey(e: KeyboardEvent) {
     if (!press(e)) return;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -244,7 +252,7 @@
             role="option"
             aria-selected={n === current}
             tabindex="-1"
-            onmousemove={() => (active = n)}
+            onmousemove={(e) => hover(e, n)}
             onclick={() => run(i)}
           >
             <span class="ico"><Icon name={i.icon} size={15} /></span>
@@ -325,7 +333,8 @@
     color: var(--text);
   }
   .results {
-    max-height: min(440px, 56vh);
+    /* down to the notice, if there is one (offButtons): 90 px are the field and the foot */
+    max-height: max(96px, min(440px, 56vh, 88vh - 90px - var(--notice, 0px)));
     overflow-y: auto;
     padding: 6px;
   }
