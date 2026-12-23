@@ -96,6 +96,9 @@ pub struct AppConfig {
     /// System notifications for new mail (IMAP IDLE).
     #[serde(default = "yes")]
     pub notifications: bool,
+    /// System notifications for what needs the user: a refused sign-in, a daemon that stopped.
+    #[serde(default = "yes")]
+    pub alerts: bool,
 }
 
 impl Default for AppConfig {
@@ -107,6 +110,7 @@ impl Default for AppConfig {
             default_provider: None,
             ai_style: String::new(),
             notifications: true,
+            alerts: true,
         }
     }
 }

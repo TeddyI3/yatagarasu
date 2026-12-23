@@ -100,13 +100,34 @@ fn validated_exe(path: PathBuf) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Launches the Yatagarasu GUI window detached (e.g. when the user clicks a
-/// notification while the window is closed).
-pub fn launch_app() -> Result<(), String> {
+/// Launches the Yatagarasu window detached (from a notification or the tray
+/// while it is closed). `target`: what to show (see src/lib/tray.ts). `token`:
+/// from the click, to come to the front on Wayland.
+///
+/// From a daemon run by systemd the window gets a unit of its own: a child of
+/// the daemon would be in its service, and closed with it.
+pub fn launch_app(target: &str, token: &str) -> Result<(), String> {
     let exe = current_executable()?;
+    let show = (!target.is_empty()).then(|| format!("--show={target}"));
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("INVOCATION_ID").is_some() {
+        let mut run = Command::new("systemd-run");
+        run.args(["--user", "--collect", "--quiet"]);
+        if !token.is_empty() {
+            run.arg(format!("--setenv=XDG_ACTIVATION_TOKEN={token}"));
+        }
+        run.arg("--").arg(&exe).args(&show).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        if run.status().is_ok_and(|s| s.success()) {
+            return Ok(());
+        }
+    }
     let mut cmd = Command::new(&exe);
+    cmd.args(&show);
     #[cfg(target_os = "linux")]
     inherit_graphical_env(&mut cmd);
+    if !token.is_empty() {
+        cmd.env("XDG_ACTIVATION_TOKEN", token);
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

@@ -62,6 +62,8 @@ export interface Config {
   defaultProvider: string | null;
   aiStyle: string;
   notifications: boolean;
+  /** of what needs the user: a refused sign-in, a stopped daemon */
+  alerts: boolean;
   sandboxAvailable: boolean;
   /** linux | macos | windows */
   platform: string;
@@ -248,6 +250,11 @@ export interface DaemonStatus {
   backend: "systemd" | "autostart" | "unsupported";
   enabled: boolean;
   running: boolean;
+  state: "starting" | "running" | "paused" | "error" | "stopped";
+  /** the state in words, in the user's language */
+  detail: string;
+  /** this desktop has a tray for the daemon's icon */
+  tray: boolean;
 }
 
 export interface AccountError {
@@ -273,8 +280,11 @@ export const api = {
   oauthCancel: () => invoke<void>("oauth_cancel"),
   oauthImportGoogle: () => invoke<boolean>("oauth_import_google"),
   oauthSetMicrosoft: (clientId: string) => invoke<void>("oauth_set_microsoft", { clientId }),
-  savePreferences: (notifications: boolean) => invoke<void>("save_preferences", { notifications }),
+  savePreferences: (notifications: boolean, alerts: boolean) => invoke<void>("save_preferences", { notifications, alerts }),
   daemonStatus: () => invoke<DaemonStatus>("daemon_status"),
+  daemonSetPaused: (paused: boolean) => invoke<DaemonStatus>("daemon_set_paused", { paused }),
+  /** closes the window; `daemon`: and stops the background mail */
+  quit: (daemon: boolean) => invoke<void>("quit", { daemon }),
   daemonSetEnabled: (enabled: boolean) => invoke<DaemonStatus>("daemon_set_enabled", { enabled }),
   saveAiSettings: (providers: AiProvider[], defaultProvider: string | null, aiStyle: string) =>
     invoke<void>("save_ai_settings", { settings: { providers, defaultProvider, aiStyle } }),

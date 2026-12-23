@@ -12,6 +12,8 @@ mod idle;
 mod mail;
 mod oauth;
 mod sandbox;
+#[cfg(target_os = "linux")]
+mod tray;
 mod smtp;
 mod update;
 #[cfg(test)]
@@ -383,10 +385,11 @@ fn oauth_cancel() {
 }
 
 #[tauri::command]
-async fn save_preferences(app: AppHandle, notifications: bool) -> Res<()> {
+async fn save_preferences(app: AppHandle, notifications: bool, alerts: bool) -> Res<()> {
     blocking(move || {
         let mut cfg = config::load();
         cfg.notifications = notifications;
+        cfg.alerts = alerts;
         config::save(&cfg)?;
         daemon::sync_or_reload(&app);
         Ok(())
@@ -404,6 +407,32 @@ async fn daemon_set_enabled(app: AppHandle, enabled: bool) -> Res<daemon::Daemon
     let st = blocking(move || daemon::set_enabled(enabled)).await?;
     let _ = app.emit("daemon://status", st.clone());
     Ok(st)
+}
+
+#[tauri::command]
+async fn daemon_set_paused(paused: bool) -> Res<daemon::DaemonStatus> {
+    blocking(move || daemon::set_paused(paused)).await
+}
+
+/// Closes the window; `daemon`: and stops the background mail, as chosen in the tray.
+#[tauri::command]
+async fn quit(app: AppHandle, daemon: bool) -> Res<()> {
+    if daemon {
+        blocking(|| {
+            daemon::quit();
+            Ok(())
+        })
+        .await?;
+    }
+    app.exit(0);
+    Ok(())
+}
+
+/// `--show=<target>`: what the window opens on (from the tray or a notification). The page knows the
+/// targets (src/lib/tray.ts); here only their characters are checked.
+fn show_argument(args: impl Iterator<Item = String>) -> String {
+    let safe = |s: &String| s.len() <= 80 && s.chars().all(|c| c.is_ascii_alphanumeric() || ":-_".contains(c));
+    args.filter_map(|a| a.strip_prefix("--show=").map(str::to_string)).find(safe).unwrap_or_default()
 }
 
 #[derive(Deserialize)]
@@ -1150,7 +1179,7 @@ pub fn run() {
             tauri::WebviewWindowBuilder::from_config(&handle, &win_cfg)?
                 // the UI uses the same language as the backend (from LANG/LC_*), even
                 // when WebKit falls back to English because the locale is not installed
-                .initialization_script(format!("window.__YATA_LANG__ = {:?};", i18n::lang()))
+                .initialization_script(format!("window.__YATA_LANG__ = {:?}; window.__YATA_SHOW__ = {:?};", i18n::lang(), show_argument(std::env::args())))
                 // email links (target=_blank in the sandboxed iframe) arrive here:
                 // no new window, the URL goes to the UI, which asks for confirmation
                 .on_new_window(move |url, _features| {
@@ -1225,6 +1254,8 @@ pub fn run() {
             save_preferences,
             daemon_status,
             daemon_set_enabled,
+            daemon_set_paused,
+            quit,
             save_ai_settings,
             list_folders,
             ensure_archive,
@@ -1288,6 +1319,23 @@ mod tests {
         let o = |t: &str| Some(config::OAuthSettings { token_url: t.into(), client_id: "c".into(), ..Default::default() });
         let g = Account { auth: AuthKind::Oauth2, oauth: o("https://oauth2.googleapis.com/token"), ..a.clone() };
         assert!(!same_endpoint(&g, &Account { oauth: o("https://evil.test/token"), ..g.clone() }));
+    }
+
+    #[test]
+    fn the_window_opens_where_asked() {
+        let show = |args: &[&str]| show_argument(args.iter().map(|a| a.to_string()));
+        assert_eq!(show(&["yatagarasu", "--show=mail:acc1:42"]), "mail:acc1:42");
+        assert_eq!(show(&["yatagarasu"]), "");
+        assert_eq!(show(&["yatagarasu", "--show=\";alert(1)//"]), "");
+    }
+
+    #[test]
+    fn a_refused_sign_in_is_told_from_a_network_problem() {
+        assert!(mail::sign_in_refused("IMAP login failed: No Response: [AUTHENTICATIONFAILED] Invalid credentials"));
+        assert!(mail::sign_in_refused("IMAP OAuth sign-in failed: No Response: AUTHENTICATE failed"));
+        assert!(!mail::sign_in_refused("IMAP login failed: Connection Lost"));
+        assert!(!mail::sign_in_refused("IMAP login failed: No Response: [UNAVAILABLE] try later"));
+        assert!(!mail::sign_in_refused("Connection refused"));
     }
 
     #[test]

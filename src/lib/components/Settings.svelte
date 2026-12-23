@@ -401,6 +401,7 @@
 
   // ---------- general ----------
   let notifications = $state(app.config?.notifications ?? true);
+  let alerts = $state(app.config?.alerts ?? true);
   let daemon = $state<DaemonStatus | null>(null);
   let daemonBusy = $state(false);
   let daemonAsked = false;
@@ -427,6 +428,16 @@
     try {
       daemon = await api.daemonSetEnabled(enable);
       app.notify(enable ? t("Background mail daemon enabled") : t("Background mail daemon disabled"));
+    } catch (e) {
+      app.notify(errorText(e), "error");
+    } finally {
+      daemonBusy = false;
+    }
+  }
+  async function resumeDaemon() {
+    daemonBusy = true;
+    try {
+      await api.daemonSetPaused(false); // the new state arrives with "daemon://status"
     } catch (e) {
       app.notify(errorText(e), "error");
     } finally {
@@ -480,10 +491,11 @@
   /** applied at once, like the rest of this section */
   async function saveNotifications() {
     try {
-      await api.savePreferences(notifications);
+      await api.savePreferences(notifications, alerts);
       await app.reloadConfig();
     } catch (e) {
-      notifications = !notifications;
+      notifications = app.config?.notifications ?? true;
+      alerts = app.config?.alerts ?? true;
       app.notify(errorText(e), "error");
     }
   }
@@ -877,13 +889,25 @@
           </span>
         </label>
 
+        <label class="check big">
+          <input type="checkbox" bind:checked={alerts} onchange={saveNotifications} />
+          <span>
+            <b>{t("Notifications for problems")}</b>
+            <small>{t("Only for what needs you: a sign-in that your provider refuses, or background mail that stopped.")}</small>
+          </span>
+        </label>
+
         <div class="about">
           <div>
             <b class="daemon-title">
               {t("Background mail daemon")}
               {#if daemon && daemon.backend !== "unsupported"}
-                <span class="pill" class:on={daemon.running}>
-                  {#if daemon.running && daemon.enabled}
+                <span class="pill" class:on={daemon.running && daemon.state !== "paused" && daemon.state !== "error"}>
+                  {#if daemon.running && daemon.state === "paused"}
+                    {t("Paused")}
+                  {:else if daemon.running && daemon.state === "error"}
+                    {t("Not connected")}
+                  {:else if daemon.running && daemon.enabled}
                     {daemon.backend === "systemd" ? t("Active · systemd") : t("Active")}
                   {:else if daemon.running}
                     {t("Active (manual)")}
@@ -902,10 +926,21 @@
                 {t("Keeps watching for new mail even when Yatagarasu is closed and starts automatically at login, without keeping a window in memory.")}
               {/if}
             </small>
+            {#if daemon?.running && daemon.state === "error"}<small class="warn-inline">{daemon.detail}</small>{/if}
+            {#if daemon?.running}
+              <small>
+                {daemon.tray
+                  ? t("Its icon is in the system tray: from there you can open the window, check for mail, pause or quit.")
+                  : t("This desktop shows no tray icons, so the daemon has none. On GNOME, install the extension “AppIndicator and KStatusNotifierItem Support”.")}
+              </small>
+            {/if}
             {#if daemon?.enabled && !notifications}
               <small class="warn-inline">{t("Turn on “Notifications for new mail” above to see desktop alerts.")}</small>
             {/if}
           </div>
+          {#if daemon?.running && daemon.state === "paused"}
+            <button class="btn primary" disabled={daemonBusy} onclick={resumeDaemon}>{t("Resume")}</button>
+          {/if}
           {#if daemon && daemon.backend !== "unsupported"}
             <button
               class="btn"
