@@ -56,9 +56,10 @@
   }
 
   // Virtualized list: the DOM holds only the visible rows plus a margin, even
-  // with thousands of messages. Every row is one line of the same height, so
-  // positions are computed without measuring anything.
-  const ROW = 34;
+  // with thousands of messages. Every row has the same height (two lines if the
+  // user wants more room), so positions are computed without measuring anything.
+  let roomy = $derived(app.prefs.density === "comfortable");
+  let ROW = $derived(roomy ? 54 : 34);
   const OVERSCAN = 8;
   /** space above and below the rows, inside the scroll area */
   const PAD_TOP = 4;
@@ -130,9 +131,10 @@
       brought = app.search ? chosen : null;
     });
   });
-  // the same list, with new mail or longer: who has scrolled keeps the place
+  // the same list, with new mail, longer or with other rows: who has scrolled keeps the place
   $effect(() => {
     const list = app.visibleMessages;
+    ROW;
     untrack(() => {
       const i = place ? list.findIndex((m) => msgKey(m) === place!.key) : -1;
       if (i >= 0 && offsets[i] !== place!.top) moveTo(viewTop + offsets[i] - place!.top);
@@ -250,13 +252,14 @@
     app.loadMessages();
   }
 
+  const hint = (all: boolean) => app.replyKeys(all).join("+").replace("Shift+", "⇧");
   function menuItems(m: MessageSummary): MenuItem[] {
     if (menuForPicked) return pickedMenuItems();
     const role = app.folderOf(m.account, m.folder)?.role;
     const folders = moveToItems(m.account, m.folder, (path) => app.moveToFolder(m, path));
     const items: MenuItem[] = [
-      { label: t("Reply"), icon: "reply", hint: "Ctrl+R", action: () => app.withFull(m, (x) => app.reply(x)) },
-      { label: t("Reply All"), icon: "replyAll", hint: "Ctrl+⇧R", action: () => app.withFull(m, (x) => app.reply(x, true)) },
+      { label: t("Reply"), icon: "reply", hint: hint(false), action: () => app.withFull(m, (x) => app.reply(x)) },
+      { label: t("Reply All"), icon: "replyAll", hint: hint(true), action: () => app.withFull(m, (x) => app.reply(x, true)) },
       { label: t("Forward"), icon: "forward", hint: "Ctrl+⇧F", action: () => app.withFull(m, (x) => app.forward(x)) },
       "sep",
       m.seen
@@ -376,6 +379,7 @@
           class="item"
           class:selected={isSelected(key)}
           class:unread={!m.seen}
+          class:roomy
           class:menu-target={menu && !menuForPicked && msgKey(menu.m) === key}
           role="option"
           aria-selected={isSelected(key)}
@@ -384,7 +388,6 @@
           aria-label={spoken(m, who, tag)}
           tabindex={key === currentKey ? 0 : -1}
           data-key={key}
-          title={m.preview}
           onmousedown={(e) => e.shiftKey && e.preventDefault()}
           onclick={(e) => onRowClick(e, m)}
           ondblclick={(e) => !e.shiftKey && !addsToSelection(e) && app.toggleSeen(m)}
@@ -399,7 +402,7 @@
             {#if !m.seen}<span class="dot"></span>{:else if m.answered}<span class="answered" title={t("Answered")}><Icon name="reply" size={11} stroke={2} /></span>{/if}
           </span>
           <span class="from">{who}</span>
-          <span class="subject">{m.subject || t("(no subject)")}</span>
+          <span class="subject">{m.subject || t("(no subject)")}{#if roomy && m.preview}<span class="preview">{m.preview}</span>{/if}</span>
           <span class="marks">
             {#if tag}<span class="tag" style:--c={categories[tag.cat].color} title="{categories[tag.cat].label}: {tag.why}"></span>{/if}
             {#if m.flagged}<span class="flag" title={t("Flagged")}><Icon name="flag" size={12} fill /></span>{/if}
@@ -571,6 +574,7 @@
     font-weight: 500;
     color: var(--text-2);
     box-shadow: inset 0 0 0 1px var(--separator);
+    transition: background-color var(--motion-leave);
   }
   .fchip:hover {
     background: var(--bg-hover);
@@ -609,6 +613,23 @@
     border-radius: 8px;
     text-align: left;
     color: var(--text-2);
+    transition: background-color var(--motion-leave);
+  }
+  /* who and when, and under them what about */
+  .item.roomy {
+    display: grid;
+    grid-template: 18px 18px / 12px minmax(0, 1fr) auto auto;
+    align-content: center;
+    gap: 2px 8px;
+    height: 54px;
+  }
+  .item.roomy .subject {
+    grid-area: 2 / 2 / auto / -1;
+  }
+  .preview {
+    margin-left: 8px;
+    color: var(--text-3);
+    font-weight: 400;
   }
   .item:hover {
     background: var(--bg-hover);
@@ -619,6 +640,7 @@
   .item.selected,
   .item.menu-target {
     background: var(--bg-selected-muted);
+    transition-duration: 0s;
   }
   .gutter {
     flex: none;

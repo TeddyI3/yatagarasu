@@ -32,6 +32,13 @@ export function setMotion(m: Motion) {
   apply();
 }
 
+/** A --motion-* token in milliseconds, for what is animated from a script; 0 with reduced motion. */
+export function motionMs(token: "fast" | "normal" | "slow" | "open"): number {
+  if (getMotion() === "reduced") return 0;
+  const value = getComputedStyle(document.documentElement).getPropertyValue(`--motion-${token}`);
+  return parseFloat(value) * (/\dms/.test(value) ? 1 : 1000);
+}
+
 function apply() {
   document.documentElement.dataset.motion = getMotion();
 }

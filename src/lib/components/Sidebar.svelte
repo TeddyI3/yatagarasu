@@ -365,7 +365,7 @@
     text-align: left;
     color: var(--text);
     flex-shrink: 0;
-    transition: background-color var(--motion-fast) var(--ease-standard);
+    transition: background-color var(--motion-leave);
   }
   .row:hover {
     background: var(--bg-hover);

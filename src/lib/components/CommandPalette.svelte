@@ -51,8 +51,8 @@
     if (m) {
       const msg = m;
       out.push(
-        { id: "reply", icon: "reply", label: t("Reply"), keys: ["Ctrl", "R"], run: () => app.withFull(msg, (x) => app.reply(x)) },
-        { id: "replyall", icon: "replyAll", label: t("Reply All"), keys: ["Ctrl", "Shift", "R"], run: () => app.withFull(msg, (x) => app.reply(x, true)) },
+        { id: "reply", icon: "reply", label: t("Reply"), keys: app.replyKeys(false), run: () => app.withFull(msg, (x) => app.reply(x)) },
+        { id: "replyall", icon: "replyAll", label: t("Reply All"), keys: app.replyKeys(true), run: () => app.withFull(msg, (x) => app.reply(x, true)) },
         { id: "forward", icon: "forward", label: t("Forward"), keys: ["Ctrl", "Shift", "F"], run: () => app.withFull(msg, (x) => app.forward(x)) },
         { id: "archive", icon: "archive", label: t("verb|Archive"), keys: ["E"], run: () => app.moveTo(msg, "archive") },
         { id: "move", icon: "folder", label: t("Move to folder…"), keys: ["V"], stay: true, run: () => ((moving = true), (query = ""), (active = 0)) },
@@ -355,6 +355,7 @@
     padding: 0 10px;
     border-radius: 8px;
     text-align: left;
+    transition: background-color var(--motion-leave);
   }
   .item.on {
     background: var(--raised-selected);

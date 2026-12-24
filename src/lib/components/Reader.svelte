@@ -1,9 +1,12 @@
 <script lang="ts">
   import { app } from "#lib/state.svelte.js";
-  import { api, displayName, errorText, msgKey, type Contact } from "#lib/api.js";
+  import { slide } from "svelte/transition";
+  import { api, displayName, errorText, msgKey, type Contact, type FullMessage } from "#lib/api.js";
   import { fileSize, initials, longDate, misleadingName, safeName, shortDate } from "#lib/format.js";
   import Icon from "./Icon.svelte";
   import MailBody from "./MailBody.svelte";
+  import Unfold from "./Unfold.svelte";
+  import { motionMs } from "#lib/motion.js";
   import ContextMenu from "./ContextMenu.svelte";
   import { exportItems, moveToItems, pickedMenuItems, pickedRole } from "#lib/menus.js";
   import { t, tn } from "#lib/i18n/index.js";
@@ -11,6 +14,9 @@
   /** two or more messages selected: the toolbar acts on all of them */
   let multi = $derived(app.multi);
   let m = $derived(multi ? null : app.message);
+  /** The top of the card. While the message loads it is already there, from what the list knows. */
+  let head = $derived(m ?? (multi || !app.loadingMessage ? null : app.opening));
+  let cc = $derived(m?.cc ?? []);
   /** what the toolbar acts on: the selected message, also while its text loads */
   let target = $derived(app.target);
   let role = $derived(multi ? pickedRole() : target ? app.folderOf(target.account, target.folder)?.role : null);
@@ -31,11 +37,16 @@
   let moveMenu = $state<{ x: number; y: number } | null>(null);
   /** the open message's account, its mark and its folder, for the line under the title */
   let account = $derived.by(() => {
-    const a = m && app.account(m.account);
+    const a = head && app.account(head.account);
     return a ? { name: a.name || a.email, email: a.email, mark: app.markOf(a.id).color } : null;
   });
-  let folderName = $derived(m ? (app.folderOf(m.account, m.folder)?.name ?? m.folder) : "");
-  let firstName = $derived(m ? displayName(m.from).split(/\s+/)[0] : "");
+  let folderName = $derived(head ? (app.folderOf(head.account, head.folder)?.name ?? head.folder) : "");
+  let firstName = $derived(head ? displayName(head.from).split(/\s+/)[0] : "");
+  /** Reply and forward: the message on screen, or the one that is opening once it is here. */
+  const act = (f: (full: FullMessage) => void) => (m ? f(m) : void app.withFull(target, f));
+  const keys = (all: boolean) => app.replyKeys(all).map((k) => (k === "Shift" ? t("Shift") : k)).join("+");
+  /** the bar under the message does what Ctrl+R does; the button beside it the other */
+  let toAll = $derived(app.repliesToAll(false));
   const at = (e: MouseEvent) => {
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
     return { x: r.left, y: r.bottom + 4 };
@@ -109,10 +120,10 @@
         </div>
         <button class="link" onclick={() => app.clearPicked()}>{t("Deselect all")} <kbd>Esc</kbd></button>
       </div>
-    {:else if m}
-      {#key msgKey(m)}
-      <article class="message-in">
-        <h1 class="subject">{m.subject || t("(no subject)")}</h1>
+    {:else if head}
+      {#key msgKey(head)}
+      <article class="message-in" aria-busy={!m}>
+        <h1 class="subject">{head.subject || t("(no subject)")}</h1>
         <div class="meta">
           {#if account}
             <span class="acct"><span class="mark" style:background={account.mark}></span>{account.name}</span>
@@ -122,7 +133,7 @@
         </div>
 
         {#each app.thread as th (msgKey(th))}
-          <button class="card folded" onclick={() => app.select(th)}>
+          <button class="card folded" in:slide={{ duration: motionMs("normal") }} onclick={() => app.select(th)}>
             <span class="avatar">{initials(displayName(th.from))}</span>
             <span class="fold-text">
               <span class="name">{displayName(th.from)}</span>
@@ -135,44 +146,53 @@
 
         <section class="card open">
           <div class="head">
-            <span class="avatar">{initials(displayName(m.from))}</span>
+            <span class="avatar">{initials(displayName(head.from))}</span>
             <div class="who">
-              <div class="name">{displayName(m.from)} <span class="addr">{m.from?.address ?? ""}</span></div>
+              <div class="name">{displayName(head.from)} <span class="addr">{head.from?.address ?? ""}</span></div>
               <button class="rcpt" class:all={allTo} aria-expanded={allTo} title={allTo ? undefined : t("Show every recipient")} onclick={() => (allTo = !allTo)}>
-                {t("To:")} {list(m.to, allTo) || t("No recipient")}{#if m.cc.length}{#if allTo}<br />{:else}{" · "}{/if}Cc: {list(m.cc, allTo)}{/if}
+                {t("To:")} {list(head.to, allTo) || t("No recipient")}{#if cc.length}{#if allTo}<br />{:else}{" · "}{/if}Cc: {list(cc, allTo)}{/if}
               </button>
             </div>
-            <button class="tb-btn" title={t("Reply (Ctrl+R)")} aria-label={t("Reply")} onclick={() => m && app.reply(m)}><Icon name="reply" size={15} /></button>
-            <button class="tb-btn" title={t("Reply All (Ctrl+Shift+R)")} aria-label={t("Reply All")} onclick={() => m && app.reply(m, true)}><Icon name="replyAll" size={15} /></button>
-            <button class="tb-btn" title={t("Forward (Ctrl+Shift+F)")} aria-label={t("Forward")} onclick={() => m && app.forward(m)}><Icon name="forward" size={15} /></button>
-            <span class="when" title={longDate(m.date)}>{shortDate(m.date)}</span>
+            <button class="tb-btn" title="{t("Reply")} ({keys(false)})" aria-label={t("Reply")} onclick={() => act((x) => app.reply(x))}><Icon name="reply" size={15} /></button>
+            <button class="tb-btn" title="{t("Reply All")} ({keys(true)})" aria-label={t("Reply All")} onclick={() => act((x) => app.reply(x, true))}><Icon name="replyAll" size={15} /></button>
+            <button class="tb-btn" title={t("Forward (Ctrl+Shift+F)")} aria-label={t("Forward")} onclick={() => act((x) => app.forward(x))}><Icon name="forward" size={15} /></button>
+            <span class="when" title={longDate(head.date)}>{shortDate(head.date)}</span>
           </div>
-          {#if m.from}
-            {@const fake = misleadingName(m.from.name, m.from.address)}
+          {#if head.from}
+            {@const fake = misleadingName(head.from.name, head.from.address)}
             {#if fake}
-              <div class="warn" role="alert"><Icon name="junk" size={13} /> {t("The name shows “{0}” but the real sender is {1}", fake, m.from.address)}</div>
+              <div class="warn" role="alert"><Icon name="junk" size={13} /> {t("The name shows “{0}” but the real sender is {1}", fake, head.from.address)}</div>
             {/if}
           {/if}
-          <div class="body">
-            <MailBody html={m.html} text={m.text} inline={m.inline} source={{ account: m.account, folder: m.folder, uid: m.uid }} sender={m.from?.address ?? null} verified={m.senderVerified} />
+          {#if !m}<span class="sr-only" role="status">{t("Loading the message…")}</span>{/if}
+          <div class="under">
+            <Unfold>
+              {#snippet children(laidOut)}
+                {#if m}
+                  <div class="body">
+                    <MailBody html={m.html} text={m.text} inline={m.inline} source={{ account: m.account, folder: m.folder, uid: m.uid }} sender={m.from?.address ?? null} verified={m.senderVerified} onready={laidOut} />
+                  </div>
+                  {#if m.attachments.length}
+                    <div class="attachments">
+                      {#each m.attachments as a (a.index)}
+                        <button class="att" title={t("Save {0}", safeName(a.name))} onclick={() => download(a.index)}>
+                          <Icon name="paperclip" size={15} />
+                          <span class="att-text"><span class="att-name">{safeName(a.name)}</span><span class="att-size">{fileSize(a.size)}</span></span>
+                          <Icon name="download" size={14} />
+                        </button>
+                      {/each}
+                    </div>
+                  {/if}
+                {/if}
+              {/snippet}
+            </Unfold>
           </div>
-          {#if m.attachments.length}
-            <div class="attachments">
-              {#each m.attachments as a (a.index)}
-                <button class="att" title={t("Save {0}", safeName(a.name))} onclick={() => download(a.index)}>
-                  <Icon name="paperclip" size={15} />
-                  <span class="att-text"><span class="att-name">{safeName(a.name)}</span><span class="att-size">{fileSize(a.size)}</span></span>
-                  <Icon name="download" size={14} />
-                </button>
-              {/each}
-            </div>
-          {/if}
         </section>
 
         <div class="card replybar">
-          <button class="reply-to" onclick={() => m && app.reply(m)}>{t("Reply to {0}", firstName || t("sender"))}</button>
-          <button class="tb-btn labeled" onclick={() => m && app.reply(m, true)}><Icon name="replyAll" size={14} /><span>{t("Reply All")}</span></button>
-          <button class="tb-btn labeled" onclick={() => m && app.forward(m)}><Icon name="forward" size={14} /><span>{t("Forward")}</span></button>
+          <button class="reply-to" onclick={() => act((x) => app.reply(x, toAll))}>{toAll ? t("Reply to everyone") : t("Reply to {0}", firstName || t("sender"))}</button>
+          <button class="tb-btn labeled" onclick={() => act((x) => app.reply(x, !toAll))}><Icon name={toAll ? "reply" : "replyAll"} size={14} /><span>{toAll ? t("Reply") : t("Reply All")}</span></button>
+          <button class="tb-btn labeled" onclick={() => act((x) => app.forward(x))}><Icon name="forward" size={14} /><span>{t("Forward")}</span></button>
         </div>
       </article>
       {/key}
@@ -309,7 +329,9 @@
   }
   .scroll {
     flex: 1;
-    overflow-y: auto;
+    /* the room of the scrollbar is always there (it shows only if needed): or a message that outgrows the
+       pane while it opens would get narrower, and wrap again. WebKitGTK ignores scrollbar-gutter here. */
+    overflow-y: scroll;
     padding: 6px clamp(14px, 4%, 32px) 32px;
   }
   article {
@@ -369,7 +391,7 @@
     gap: 12px;
     padding: 12px 16px;
     text-align: left;
-    transition: background var(--motion-fast) var(--ease-standard);
+    transition: background-color var(--motion-leave);
   }
   .folded:hover {
     background: var(--bg-selected-muted);
@@ -481,14 +503,16 @@
     font-size: 12px;
     font-weight: 500;
   }
-  .body {
+  .under {
     margin: 14px 0 0 var(--under-name);
   }
   .attachments {
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
-    margin: 16px 0 0 var(--under-name);
+    /* room for the edge of the cards while the message unfolds, and cuts what sticks out */
+    padding: 1px 1px 8px;
+    margin: 15px 0 -8px;
   }
   .att {
     display: flex;
@@ -500,6 +524,7 @@
     box-shadow: var(--shadow-card);
     color: var(--text-2);
     text-align: left;
+    transition: background-color var(--motion-leave);
   }
   .att:hover {
     background: var(--bg-hover);
@@ -533,6 +558,7 @@
     border-radius: 8px;
     text-align: left;
     color: var(--text-2);
+    transition: background-color var(--motion-leave);
   }
   .reply-to:hover {
     background: var(--bg-hover);

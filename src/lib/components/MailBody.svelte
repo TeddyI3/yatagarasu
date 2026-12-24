@@ -3,6 +3,7 @@
   import { api, msgKey, type InlinePart } from "#lib/api.js";
   import Icon from "./Icon.svelte";
   import { t } from "#lib/i18n/index.js";
+  import { answerTheme } from "#lib/prefs.js";
   import { isDesigned, mailLook, mapAttribute, mapCss } from "#lib/mailstyle.js";
   // the interface font, inlined: the email's frame only accepts fonts as data: (CSP)
   import geistLatin from "../../../node_modules/@fontsource-variable/geist/files/geist-latin-wght-normal.woff2?inline";
@@ -17,6 +18,7 @@
     print = false,
     remote = false,
     onrendered,
+    onready,
   }: {
     html: string | null;
     text: string;
@@ -33,6 +35,8 @@
     remote?: boolean;
     /** print: called once the content and its images are laid out */
     onrendered?: () => void;
+    /** the message is laid out, at its height (its remote images may still be on their way) */
+    onready?: () => void;
   } = $props();
 
   let allowRemote = $state(false);
@@ -42,14 +46,8 @@
     html;
     original = false;
   });
-  // the frame follows the system's light/dark switch like the rest of the window
-  const darkQuery = matchMedia("(prefers-color-scheme: dark)");
-  let dark = $state(darkQuery.matches);
-  $effect(() => {
-    const onChange = (e: MediaQueryListEvent) => (dark = e.matches);
-    darkQuery.addEventListener("change", onChange);
-    return () => darkQuery.removeEventListener("change", onChange);
-  });
+  // the frame has the theme of the rest of the window
+  let dark = $derived(app.dark);
   let frame = $state<HTMLIFrameElement>();
   let height = $state(80);
   /** the mail paints a ground of its own: it fills the frame up to rounded corners */
@@ -65,7 +63,9 @@
   const sourceKey = () => (source ? msgKey(source) : null);
   // plain text: nothing to wait for
   $effect(() => {
-    if (print && !html) onrendered?.();
+    if (html) return;
+    if (print) onrendered?.();
+    onready?.();
   });
 
   // Inline images: raw bytes from the backend (ArrayBuffer, no Base64 or
@@ -156,7 +156,9 @@
         }
       }
       if (tag === "STYLE") {
-        const css = el.textContent ?? "";
+        let css = el.textContent ?? "";
+        // the frame would answer for the system, and the user chose another theme
+        if (app.prefs.theme !== "system" && !print) el.textContent = css = answerTheme(css, dark && !original);
         styles.push(css);
         if (!remote) remote = REMOTE_CSS.test(css);
         if (mapping) el.textContent = mapCss(css);
@@ -299,6 +301,8 @@
       });
     });
     observer.observe(root);
+    // not the empty page that waits for the inline images
+    if (doc.querySelector("meta")) onready?.();
     if (print) afterImages(doc).then(() => requestAnimationFrame(() => (measure(), onrendered?.())));
   }
 
@@ -309,7 +313,11 @@
       await new Promise((ok) => setTimeout(ok, 100));
     }
   }
-  $effect(() => () => observer?.disconnect());
+  // another page is about to load in the frame (handleLoad watches it again), or the message goes
+  $effect.pre(() => {
+    srcdoc;
+    return () => observer?.disconnect();
+  });
 
   // plain text: clickable links, dimmed quotes
   const urlRe = /(https?:\/\/[^\s<>"')\]]+)/g;

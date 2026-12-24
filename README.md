@@ -87,7 +87,7 @@ content.
   views; create, edit and delete events, recurring ones included (RRULE computed in the event's time zone).
   Event details: **Join** button for Meet, Zoom, Teams and other video calls, clickable links, location on the
   map, organizer and guests with their answers, relative time ("in 25 min", "in progress")
-- Message list with preview and infinite scroll, **virtualized** (smooth with thousands of messages); it keeps its
+- Message list with infinite scroll, on one line or two (with a preview), **virtualized** (smooth with thousands of messages); it keeps its
   place when new mail arrives
 - **Instant search** in the local cache (subject, sender, recipients, preview; accent-insensitive), completed by
   the server's results, which also search the text and messages never downloaded
@@ -107,6 +107,9 @@ content.
 - **Conversations**: the open message shows the other messages of the same thread (Sent included), immediately
   from the cache; the server is queried only for messages that reply to something
 - **Signature** per account
+- **Undo send** (off until you choose how long, *Settings → Reading and writing*): a sent message waits some seconds and
+  can be taken back. Closing the app sends it first; if it cannot leave, it goes to Drafts and a notification says so
+- Your choice of when an opened message counts as read, and whether a reply goes to one or to all
 - Copy in "Sent" for servers that do not do it themselves
 - AI assistant with streaming output, which says beforehand whether it can work and what is missing:
   - **Summarize**, **Draft reply**, **What do I need to do?**, free questions about the email
@@ -116,7 +119,7 @@ content.
     Promotions) with quick filters
   - Personal style added to every request
 - **Automatic signed updates** and a diagnostics report for bug reports
-- Light/dark theme following the system, native title bar (with folder and unread count in the title)
+- Light/dark theme following the system or chosen in the settings, native title bar (with folder and unread count in the title)
 - **Usable without the mouse**, with contrast and names for screen readers checked against WCAG 2.2 AA; what is still
   missing is in the [design audit](ux-audit-yatagarasu.md)
 
@@ -164,7 +167,7 @@ window is open ("Notifications for problems", which can be turned off).
 | `↑ ↓` or `j k` · `Home` `End` | Previous/next message · first/last loaded |
 | `Space` / `Shift+Space` | Scroll the open message, from the list too |
 | `Del` · `e` · `u` · `l` | Trash · Archive · Read/unread · Flag |
-| `Ctrl+Z` | Undo the last archive, delete or move, while its notice is on screen |
+| `Ctrl+Z` | Undo the last archive, delete or move, or take back a sent message, while its notice is on screen |
 | `Ctrl++` `Ctrl+-` `Ctrl+0` | Larger, smaller, normal size (80–200 %, as far as the window has room) |
 | `Ctrl+P` | Export the message as PDF |
 | `Ctrl+Enter` / `Ctrl+S` | Send / Save draft (in the composer) |
@@ -346,8 +349,11 @@ never shown: `t("verb|Archive")` is the button, `t("Archive")` the folder (front
 ### Interface
 
 **Motion.** Durations, curves and entrances are the `--motion-*`, `--ease-*` and `--enter-*` tokens of `src/app.css`; a
-test refuses other values in the components. Only `transform` and `opacity` move (folding an account in the sidebar also
-animates its height). Settings → General → Motion & Animations has two options, Smooth animations and Reduced motion.
+test refuses other values in the components. Only `transform` and `opacity` move, with two exceptions that animate a
+height: folding an account in the sidebar, and a message that opens (`Unfold.svelte`: its header is there at once, lines
+take the place of a text that needs more than a moment, then the card grows once to the height of the message, or to the
+end of the window if it is longer; going quickly through the list nothing moves). What is under the pointer changes color
+at once and fades when the pointer leaves: `transition: background-color var(--motion-leave)`, the rest is in `app.css`. Settings → General → Motion & Animations has two options, Smooth animations and Reduced motion.
 Until one is picked the app follows the system's "reduce motion", also while it is open; a choice that differs from the
 system's wins over it and is remembered; picking what the system asks for goes back to following it.
 Do not put blurred shadows on something as tall as an email: without the GPU they are drawn again at every frame.

@@ -238,6 +238,7 @@
     border-radius: 8px;
     text-align: left;
     color: var(--text);
+    transition: background-color var(--motion-leave);
   }
   .ctx:focus {
     outline: none;
