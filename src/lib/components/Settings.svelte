@@ -70,6 +70,17 @@
   let accountDirty = $derived(JSON.stringify(account) !== opened || !!password);
   let busy = $state(false);
   let oauthState = $state<"idle" | "waiting" | "done">("idle");
+  /** while the browser is open, what is being authorized stays as it is */
+  const waiting = $derived(oauthState === "waiting");
+  /** the account as it was at the last sign-in: the access is for that one only */
+  let granted = $state.raw<Account | null>(null);
+  const access = (a: Account) => JSON.stringify([a.email.trim(), a.username.trim(), a.oauth]);
+  const host = (h: string) => h.trim().toLowerCase();
+  /** the form is no longer what was authorized (servers still empty at the sign-in can be filled in) */
+  const outdated = $derived(
+    account.auth === "oauth2" && granted !== null &&
+      (access(account) !== access(granted) || (["imapHost", "smtpHost"] as const).some((k) => host(granted![k]) && host(granted![k]) !== host(account[k]))),
+  );
   let hint = $state("");
 
   function edit(id: string | null) {
@@ -82,6 +93,7 @@
     prevEmail = account.email;
     accountStatus = null;
     oauthState = "idle";
+    granted = null;
     hint = "";
     manual = false;
   }
@@ -159,8 +171,7 @@
     account.username = account.email;
     account.auth = "oauth2";
     account.oauth = blankOAuth(p);
-    await oauthLogin(true);
-    if (oauthState === "done") await saveAccount();
+    if (await oauthLogin(true)) await saveAccount();
   }
 
   async function importGoogle() {
@@ -206,25 +217,39 @@
   }
 
   /** `saves`: who asks saves the account afterwards, with no “Save” to press */
-  async function oauthLogin(saves = false) {
+  async function oauthLogin(saves = false): Promise<boolean> {
     const p = account.oauth?.provider;
     if (!account.oauth?.clientId.trim() && !((p === "google" || p === "microsoft") && builtin[p])) {
       accountStatus = { ok: false, text: t("Enter the OAuth Client ID.") };
-      return;
+      return false;
     }
+    const form = account;
+    const asked = $state.snapshot(account);
     oauthState = "waiting";
     accountStatus = { ok: true, text: t("Complete the sign-in in the browser…") };
     try {
-      await api.oauthConnect($state.snapshot(account));
+      await api.oauthConnect(asked);
+      if (account !== form || oauthState !== "waiting") return false; // left meanwhile: the answer is not for this form
+      granted = asked;
       oauthState = "done";
       accountStatus = { ok: true, text: saves ? t("Access authorized.") : saved ? t("Access authorized. Press “Save” to store it.") : t("Access authorized. Press “Add” to store it.") };
+      return true;
     } catch (e) {
+      if (account !== form || oauthState !== "waiting") return false;
       oauthState = "idle";
       accountStatus = { ok: false, text: errorText(e) };
+      return false;
     }
   }
 
+  /** the access just obtained goes neither to another account nor to another server */
+  function refused() {
+    if (outdated) accountStatus = { ok: false, text: t("The account changed after the sign-in. Sign in again to authorize it.") };
+    return outdated;
+  }
+
   async function testAccount() {
+    if (refused()) return;
     busy = true;
     accountStatus = null;
     try {
@@ -241,6 +266,7 @@
       accountStatus = { ok: false, text: t("Fill in email, IMAP server and SMTP server.") };
       return;
     }
+    if (refused()) return;
     busy = true;
     try {
       const r = await api.saveAccount($state.snapshot(account), account.auth === "password" ? cleanPassword() || null : null);
@@ -579,6 +605,7 @@
   // a sign-in left half way does not go on behind the closed window
   onMount(() => () => {
     if (oauthState === "waiting") api.oauthCancel();
+    oauthState = "idle";
   });
 </script>
 
@@ -643,7 +670,7 @@
           {#if !saved}
             <div class="presets" role="group" aria-label={t("Mail service")}>
               {#each Object.keys(mailPresets) as name}
-                <button class="chip" onclick={() => applyPreset(name)}>{name}</button>
+                <button class="chip" disabled={waiting} onclick={() => applyPreset(name)}>{name}</button>
               {/each}
             </div>
           {/if}
@@ -653,7 +680,7 @@
             <label for="f-name">{t("Name")}</label>
             <input id="f-name" class="field" autocomplete="name" bind:value={account.name} placeholder={t("John Smith")} />
             <label for="f-email">Email</label>
-            <input id="f-email" class="field" type="email" autocomplete="email" bind:value={account.email} oninput={onEmail} placeholder={t("john@example.com")} />
+            <input id="f-email" class="field" type="email" autocomplete="email" bind:value={account.email} disabled={waiting} oninput={onEmail} placeholder={t("john@example.com")} />
             {#if quick && cloud}
               <span></span>
               <div class="quick">
@@ -713,18 +740,18 @@
                   </div>
                 {/if}
                 <div class="alt">
-                  {#if cloud === "google" && !builtin.google && !googleSetup}<button class="link" onclick={() => (googleSetup = true)}>{t("Sign in with Google (advanced setup)")}</button> ·{:else if cloud === "google"}<button class="link" onclick={usePassword}>{t("Use an app password")}</button> ·{/if}
-                  <button class="link" onclick={() => (manual = true)}>{t("Manual settings")}</button>
+                  {#if cloud === "google" && !builtin.google && !googleSetup}<button class="link" onclick={() => (googleSetup = true)}>{t("Sign in with Google (advanced setup)")}</button> ·{:else if cloud === "google"}<button class="link" disabled={waiting} onclick={usePassword}>{t("Use an app password")}</button> ·{/if}
+                  <button class="link" disabled={waiting} onclick={() => (manual = true)}>{t("Manual settings")}</button>
                 </div>
               </div>
             {:else}
             <label for="f-user">{t("User")}</label>
-            <input id="f-user" class="field" autocomplete="username" bind:value={account.username} />
+            <input id="f-user" class="field" autocomplete="username" bind:value={account.username} disabled={waiting} />
 
             <span class="lbl" id="f-auth">{t("Sign-in")}</span>
             <div class="segmented small" role="group" aria-labelledby="f-auth">
-              <button class:on={account.auth === "password"} aria-pressed={account.auth === "password"} onclick={() => setAuth("password")}>{t("Password")}</button>
-              <button class:on={account.auth === "oauth2"} aria-pressed={account.auth === "oauth2"} onclick={() => setAuth("oauth2")}>OAuth2</button>
+              <button class:on={account.auth === "password"} aria-pressed={account.auth === "password"} disabled={waiting} onclick={() => setAuth("password")}>{t("Password")}</button>
+              <button class:on={account.auth === "oauth2"} aria-pressed={account.auth === "oauth2"} disabled={waiting} onclick={() => setAuth("oauth2")}>OAuth2</button>
             </div>
 
             {#if account.auth === "password"}
@@ -732,7 +759,7 @@
               <input id="f-pass" class="field" type="password" autocomplete="current-password" bind:value={password} placeholder={saved?.hasSecret && saved.auth === "password" ? `•••••••• (${t("unchanged")})` : ""} />
             {:else if account.oauth}
               <label for="f-oprov">Provider</label>
-              <select id="f-oprov" class="field" bind:value={account.oauth.provider}>
+              <select id="f-oprov" class="field" bind:value={account.oauth.provider} disabled={waiting}>
                 <option value="google">Google (Gmail, Workspace)</option>
                 <option value="microsoft">Microsoft (Outlook, 365)</option>
                 <option value="custom">{t("Custom")}</option>
@@ -742,6 +769,7 @@
                 id="f-cid"
                 class="field mono"
                 bind:value={account.oauth.clientId}
+                disabled={waiting}
                 spellcheck="false"
                 placeholder={(account.oauth.provider === "google" || account.oauth.provider === "microsoft") && builtin[account.oauth.provider] ? t("built into Yatagarasu (leave empty)") : ""}
               />
@@ -751,6 +779,7 @@
                 id="f-csec"
                 class="field mono"
                 value={account.oauth.clientSecret ?? ""}
+                disabled={waiting}
                 oninput={(e) => (account.oauth!.clientSecret = (e.currentTarget as HTMLInputElement).value || null)}
                 placeholder={account.oauth.provider === "google" ? t("required by Google for desktop apps") : t("optional")}
                 spellcheck="false"
@@ -758,11 +787,11 @@
               {/if}
               {#if account.oauth.provider === "custom"}
                 <label for="f-aurl">{t("Authorization")}</label>
-                <input id="f-aurl" class="field mono" bind:value={account.oauth.authUrl} placeholder="https://…/authorize" />
+                <input id="f-aurl" class="field mono" bind:value={account.oauth.authUrl} disabled={waiting} placeholder="https://…/authorize" />
                 <label for="f-turl">Token</label>
-                <input id="f-turl" class="field mono" bind:value={account.oauth.tokenUrl} placeholder="https://…/token" />
+                <input id="f-turl" class="field mono" bind:value={account.oauth.tokenUrl} disabled={waiting} placeholder="https://…/token" />
                 <label for="f-scope">Scope</label>
-                <input id="f-scope" class="field mono" bind:value={account.oauth.scope} />
+                <input id="f-scope" class="field mono" bind:value={account.oauth.scope} disabled={waiting} />
               {/if}
               <span></span>
               <div class="oauth-row">
@@ -771,12 +800,12 @@
                   <div class="spinner"></div>
                 {:else}
                   <button class="btn primary" onclick={() => {
-                    manual = true; // an address changed meanwhile must not take the form, and its “Save”, away
+                    manual = true; // an address changed afterwards must not take the form, and its “Save”, away
                     oauthLogin();
                   }}>
                     {oauthState === "done" || (saved?.auth === "oauth2" && saved.hasSecret) ? t("Sign in again") : t("Sign in with the browser")}
                   </button>
-                  {#if oauthState === "done" || (saved?.auth === "oauth2" && saved.hasSecret)}<span class="ok-mark"><Icon name="check" size={13} /> {t("authorized")}</span>{/if}
+                  {#if !outdated && (oauthState === "done" || (saved?.auth === "oauth2" && saved.hasSecret))}<span class="ok-mark"><Icon name="check" size={13} /> {t("authorized")}</span>{/if}
                 {/if}
               </div>
               <span></span>
@@ -788,7 +817,7 @@
             <div class="divider">{t("Incoming mail (IMAP)")}</div>
             <label for="f-imap">Server</label>
             <div class="server">
-              <input id="f-imap" class="field" bind:value={account.imapHost} placeholder={t("imap.example.com")} />
+              <input id="f-imap" class="field" bind:value={account.imapHost} disabled={waiting} placeholder={t("imap.example.com")} />
               <input class="field port" type="number" min="1" max="65535" bind:value={account.imapPort} aria-label={t("IMAP port")} />
               <select class="field sec" bind:value={account.imapSecurity} aria-label={t("IMAP security")}>
                 <option value="tls">SSL/TLS</option>
@@ -799,7 +828,7 @@
             <div class="divider">{t("Outgoing mail (SMTP)")}</div>
             <label for="f-smtp">Server</label>
             <div class="server">
-              <input id="f-smtp" class="field" bind:value={account.smtpHost} placeholder={t("smtp.example.com")} />
+              <input id="f-smtp" class="field" bind:value={account.smtpHost} disabled={waiting} placeholder={t("smtp.example.com")} />
               <input class="field port" type="number" min="1" max="65535" bind:value={account.smtpPort} aria-label={t("SMTP port")} />
               <select class="field sec" bind:value={account.smtpSecurity} aria-label={t("SMTP security")}>
                 <option value="tls">SSL/TLS</option>
@@ -1142,8 +1171,8 @@
           <div class="grow"></div>
         {/if}
         {#if !quick}
-          <button class="btn" disabled={busy} onclick={testAccount}>{#if busy}<div class="spinner"></div>{/if} {t("Verify")}</button>
-          <button class="btn primary" disabled={busy} onclick={saveAccount}>{saved ? t("Save") : t("Add")}</button>
+          <button class="btn" disabled={busy || waiting} onclick={testAccount}>{#if busy}<div class="spinner"></div>{/if} {t("Verify")}</button>
+          <button class="btn primary" disabled={busy || waiting} onclick={saveAccount}>{saved ? t("Save") : t("Add")}</button>
         {/if}
       {:else if tab === "ai"}
         <button class="btn primary" onclick={() => saveAi()}>{t("Save")}</button>
@@ -1250,8 +1279,11 @@
     font-size: 12px;
     font-weight: 500;
   }
-  .chip:hover {
+  .chip:hover:not(:disabled) {
     background: color-mix(in srgb, var(--text) 8%, var(--bg-input));
+  }
+  .acc-form :is(.chip, .link, .field, .segmented button):disabled {
+    opacity: 0.5;
   }
   .hint {
     text-align: center;
@@ -1718,7 +1750,7 @@
     font: inherit;
     color: var(--accent-text);
   }
-  .link:hover {
+  .link:hover:not(:disabled) {
     text-decoration: underline;
   }
   .alt {

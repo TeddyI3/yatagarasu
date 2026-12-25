@@ -129,7 +129,7 @@
   const keys = ai === "service" && q.get("key") !== "none" ? { openai: q.get("key") ?? "good" } : {};
   const config = {
     accounts, providers: providers.map((p) => ({ ...p, hasKey: !!keys[p.id] })), defaultProvider: providers[0]?.id ?? null, aiStyle: "", notifications: true, alerts: true,
-    sandboxAvailable: q.get("sandbox") !== "0", platform: "linux", oauthClients: { google: false, microsoft: false },
+    sandboxAvailable: q.get("sandbox") !== "0", platform: "linux", oauthClients: { google: q.get("oauth") === "1", microsoft: q.get("oauth") === "1" },
   };
   /** same answers as `status` in src-tauri/src/ai.rs */
   const statusOf = (p) => {
@@ -308,8 +308,9 @@
     diagnostics: async () => "Yatagarasu\nLinux",
     test_account: async () => "IMAP and SMTP work",
     save_account: async ({ input }) => ({ id: input.account.id, inKeyring: true }),
-    // the browser is open until window.__mock.authorize()
-    oauth_connect: () => new Promise((ok) => (window.__mock.authorize = ok)),
+    // the browser is open until window.__mock.authorize(), or until the sign-in is cancelled
+    oauth_connect: () => new Promise((ok, no) => Object.assign(window.__mock, { authorize: ok, refuse: no })),
+    oauth_cancel: async () => window.__mock.refuse?.("Sign-in cancelled"),
     delete_account: async ({ id }) => void accounts.splice(accounts.findIndex((a) => a.id === id), 1),
     "plugin:event|listen": async ({ event: name, handler }) => {
       const id = next++;
@@ -324,7 +325,7 @@
     "plugin:webview|set_webview_zoom": async ({ value }) => void (window.__mock.zoom = value),
     "plugin:app|version": async () => "0.0.0",
   };
-  for (const name of ["ai_cancel", "ai_input", "calendar_create", "calendar_update", "export_eml", "export_eml_many", "export_pdf", "mark_folder_read", "oauth_cancel", "open_link", "quit", "remove_attachment", "triage_put"]) command[name] = nothing;
+  for (const name of ["ai_cancel", "ai_input", "calendar_create", "calendar_update", "export_eml", "export_eml_many", "export_pdf", "mark_folder_read", "open_link", "quit", "remove_attachment", "triage_put"]) command[name] = nothing;
 
   // ---------- the window Tauri gives the page ----------
   const listeners = {};

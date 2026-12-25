@@ -17,6 +17,7 @@
  "Access authorized.": "Accesso autorizzato.",
  "Access authorized. Press “Save” to store it.": "Accesso autorizzato. Premi «Salva» per memorizzarlo.",
  "Access authorized. Press “Add” to store it.": "Accesso autorizzato. Premi «Aggiungi» per memorizzarlo.",
+ "The account changed after the sign-in. Sign in again to authorize it.": "L'account è cambiato dopo l'accesso. Accedi di nuovo per autorizzarlo.",
  "Access denied: {0}{1}": "Accesso negato: {0}{1}",
  "access to:": "accesso a:",
  "Account color": "Colore dell'account",

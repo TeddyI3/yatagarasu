@@ -1490,7 +1490,101 @@ describe("the interface, with the keyboard", { skip }, () => {
     await goes(b, ".toast");
     await b.until(() => document.activeElement.closest(".palette"));
   });
-  ui("a sign-in from the full form leaves the account to add, also if the address becomes a Gmail one meanwhile", "dark", async (b) => {
+  /** the quick sign-in of alex@gmail.com, with the browser open */
+  const signingIn = async (b, query = "accounts=0") => {
+    await b.load(`${query}&oauth=1`);
+    if (query !== "accounts=0") {
+      await settings(b);
+      await press(b, "Add account");
+    }
+    await fill(b, "#f-email", "alex@gmail.com");
+    await press(b, "Sign in with Google");
+    await b.until(() => window.__mock.authorize);
+  };
+  const authorize = (b) => b.js(() => void window.__mock.authorize());
+  /** Puts a letter before the address, with the mouse and the keyboard: a field that is off does not take it. */
+  const retype = async (b, css = "#f-email") => {
+    await b.click(css);
+    await b.keys(KEY.home);
+    await b.keys("b");
+  };
+  const savedAs = async (b) => {
+    await b.until(() => window.__calls.some(([name]) => name === "save_account"));
+    const [{ input: { account } }, ...more] = await calls(b, "save_account");
+    assert.equal(more.length, 0, "saved once");
+    return [account.email, account.username, account.auth, account.oauth?.provider, account.imapHost, account.smtpHost];
+  };
+  const GMAIL = ["alex@gmail.com", "alex@gmail.com", "oauth2", "google", "imap.gmail.com", "smtp.gmail.com"];
+  ui("an address typed while the browser is open is not saved with the access of another", "dark", async (b) => {
+    await signingIn(b);
+    await retype(b);
+    await authorize(b);
+    assert.deepEqual(await savedAs(b), GMAIL);
+  });
+  ui("a mail service chosen while the browser is open does not get the access of another", "dark", async (b) => {
+    await signingIn(b);
+    assert.equal(await text(b, ".presets .chip:nth-child(3)"), "iCloud");
+    await b.click(".presets .chip:nth-child(3)");
+    await authorize(b);
+    assert.deepEqual(await savedAs(b), GMAIL);
+  });
+  ui("the app password cannot be chosen while the browser is open", "dark", async (b) => {
+    await signingIn(b);
+    assert.equal(await text(b, ".alt .link"), "Use an app password");
+    await b.click(".alt .link");
+    await authorize(b);
+    assert.deepEqual(await savedAs(b), GMAIL);
+  });
+  ui("a cancelled sign-in saves nothing and gives the form back", "dark", async (b) => {
+    await signingIn(b);
+    await press(b, "Cancel");
+    await b.until(() => /Sign-in cancelled/.test(document.querySelector("[role=dialog] [role=alert]")?.innerText));
+    assert.equal((await calls(b, "save_account")).length, 0);
+    await retype(b);
+    assert.equal(await b.js(() => document.querySelector("#f-email").value), "balex@gmail.com");
+    await b.js(() => void (window.__mock.authorize = null));
+    await press(b, "Sign in with Google");
+    await b.until(() => window.__mock.authorize);
+    await authorize(b);
+    assert.equal((await savedAs(b))[0], "balex@gmail.com");
+  });
+  ui("a sign-in left for another account saves neither, also if it was authorized just then", "dark", async (b) => {
+    await signingIn(b, "accounts=1");
+    await b.js(() => void (window.__mock.refuse = null)); // the cancel comes too late
+    await b.click(".acc-list .acc");
+    await press(b, "Discard");
+    await b.until(() => document.querySelector(".acc-list .acc").getAttribute("aria-current") === "true");
+    await authorize(b);
+    await b.settle();
+    assert.equal((await calls(b, "save_account")).length, 0);
+    assert.equal(await there(b, "[role=dialog] .status"), false, "and says nothing on the other account");
+  });
+  ui("a sign-in left by closing the window saves nothing, also if it was authorized just then", "dark", async (b) => {
+    await signingIn(b, "accounts=1");
+    await b.js(() => void (window.__mock.refuse = null)); // the cancel comes too late
+    await press(b, "Close", "[role=dialog]");
+    await press(b, "Discard");
+    await goes(b, "#f-email");
+    assert.equal((await calls(b, "oauth_cancel")).length, 1);
+    await authorize(b);
+    await b.settle();
+    assert.equal((await calls(b, "save_account")).length, 0);
+  });
+  ui("an account already there is authorized and saved with its own address", "dark", async (b) => {
+    await b.load("accounts=1&oauth=1");
+    await settings(b);
+    const before = await b.js(() => window.__mock.accounts[0].email);
+    await press(b, "OAuth2");
+    await press(b, "Sign in with the browser");
+    await b.until(() => window.__mock.authorize);
+    await authorize(b);
+    await b.until(() => /Press “Save” to store it/.test(document.querySelector("[role=dialog]").innerText));
+    await press(b, "Save", "[role=dialog] footer");
+    const [email, , auth] = await savedAs(b);
+    assert.deepEqual([email, auth], [before, "oauth2"]);
+  });
+  /** the same from the full form, for an address of no known service */
+  const signingInByHand = async (b) => {
     await b.load("accounts=0");
     await fill(b, "#f-email", "alex@studio.example");
     await appears(b, "#f-user");
@@ -1498,12 +1592,49 @@ describe("the interface, with the keyboard", { skip }, () => {
     await fill(b, "#f-cid", "client");
     await press(b, "Sign in with the browser");
     await b.until(() => window.__mock.authorize);
-    await fill(b, "#f-email", "alex@gmail.com");
-    await b.js(() => void window.__mock.authorize());
+  };
+  const authorized = async (b) => {
+    await authorize(b);
     await b.until(() => /Access authorized/.test(document.querySelector("[role=dialog]").innerText));
+  };
+  ui("a sign-in from the full form leaves the account to add, as it was authorized", "dark", async (b) => {
+    await signingInByHand(b);
+    for (const css of ["#f-email", "#f-user", "#f-cid"]) await retype(b, css);
+    await b.click(".presets .chip:nth-child(3)");
+    await authorized(b);
     assert.match(await text(b, "[role=dialog]"), /Access authorized\. Press “Add” to store it\./);
-    assert.equal(await text(b, "[role=dialog] footer .btn.primary"), "Add");
     assert.equal((await calls(b, "save_account")).length, 0);
+    await fill(b, "#f-imap", "imap.studio.example"); // the servers come after the sign-in in the form
+    await fill(b, "#f-smtp", "smtp.studio.example");
+    await press(b, "Add", "[role=dialog] footer");
+    assert.deepEqual(await savedAs(b), ["alex@studio.example", "alex@studio.example", "oauth2", "google", "imap.studio.example", "smtp.studio.example"]);
+  });
+  ui("an account changed after the sign-in must be authorized again", "dark", async (b) => {
+    await signingInByHand(b);
+    await authorized(b);
+    await fill(b, "#f-imap", "imap.studio.example");
+    await fill(b, "#f-smtp", "smtp.studio.example");
+    await retype(b);
+    await press(b, "Add", "[role=dialog] footer");
+    await b.until(() => /Sign in again/.test(document.querySelector("[role=dialog] [role=alert]")?.innerText));
+    assert.equal((await calls(b, "save_account")).length, 0);
+    // “Verify” does not send the access to it either
+    await press(b, "Verify", "[role=dialog] footer");
+    await b.settle();
+    assert.equal((await calls(b, "test_account")).length, 0);
+    // a second sign-in that is cancelled leaves the first access behind: still not for this address
+    await press(b, "Sign in again");
+    await press(b, "Cancel sign-in");
+    await b.until(() => /Sign-in cancelled/.test(document.querySelector("[role=dialog] [role=alert]")?.innerText));
+    await press(b, "Add", "[role=dialog] footer");
+    await b.until(() => /Sign in again/.test(document.querySelector("[role=dialog] [role=alert]")?.innerText));
+    assert.equal((await calls(b, "save_account")).length, 0);
+    await b.js(() => void (window.__mock.authorize = null));
+    await press(b, "Sign in with the browser");
+    await b.until(() => window.__mock.authorize);
+    await authorized(b);
+    await press(b, "Add", "[role=dialog] footer");
+    assert.equal((await savedAs(b))[0], "balex@studio.example");
   });
   ui("the ring is on the controls of a window, not around it", "dark", async (b) => {
     const ring = () => b.js(() => [document.activeElement.getAttribute("role"), getComputedStyle(document.activeElement).outlineStyle]);
