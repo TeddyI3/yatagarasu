@@ -159,7 +159,7 @@
     account.username = account.email;
     account.auth = "oauth2";
     account.oauth = blankOAuth(p);
-    await oauthLogin();
+    await oauthLogin(true);
     if (oauthState === "done") await saveAccount();
   }
 
@@ -205,7 +205,8 @@
     accountStatus = null;
   }
 
-  async function oauthLogin() {
+  /** `saves`: who asks saves the account afterwards, with no “Save” to press */
+  async function oauthLogin(saves = false) {
     const p = account.oauth?.provider;
     if (!account.oauth?.clientId.trim() && !((p === "google" || p === "microsoft") && builtin[p])) {
       accountStatus = { ok: false, text: t("Enter the OAuth Client ID.") };
@@ -216,7 +217,7 @@
     try {
       await api.oauthConnect($state.snapshot(account));
       oauthState = "done";
-      accountStatus = { ok: true, text: t("Access authorized. Press “Save” to store it.") };
+      accountStatus = { ok: true, text: saves ? t("Access authorized.") : saved ? t("Access authorized. Press “Save” to store it.") : t("Access authorized. Press “Add” to store it.") };
     } catch (e) {
       oauthState = "idle";
       accountStatus = { ok: false, text: errorText(e) };
@@ -620,7 +621,7 @@
                 <span class="av" style:background={app.markOf(a.id).color} style:color={app.markOf(a.id).ink}>{initials(a.name || a.email)}</span>
                 <span class="acc-txt">
                   <b>{a.name || a.email}</b>
-                  <small>{a.auth === "oauth2" ? "OAuth2" : t("Password")}{a.hasSecret ? "" : ` · ${t("credentials missing")}`}</small>
+                  <small>{[a.name && a.email, !a.hasSecret && t("credentials missing")].filter(Boolean).join(" · ")}</small>
                 </span>
               </button>
             {/each}
@@ -636,7 +637,7 @@
             <div class="welcome">
               <img src="/favicon.png" alt="" />
               <h2>{t("Welcome to Yatagarasu")}</h2>
-              <p>{t("Connect your mail account to get started.")}</p>
+              <p>{t("Connect your mail account.")}</p>
             </div>
           {/if}
           {#if !saved}
@@ -665,6 +666,7 @@
                     </div>
                   {:else}
                     <button class="btn primary big" disabled={busy} onclick={quickSignIn}>
+                      {#if busy}<div class="spinner"></div>{/if}
                       {t("Sign in with {0}", cloudName(cloud))}
                     </button>
                     <p class="small-note">{t("The browser opens: sign in and authorize Yatagarasu. No password is needed here.")}</p>
@@ -768,7 +770,10 @@
                   <button class="btn" onclick={() => api.oauthCancel()}>{t("Cancel sign-in")}</button>
                   <div class="spinner"></div>
                 {:else}
-                  <button class="btn primary" onclick={oauthLogin}>
+                  <button class="btn primary" onclick={() => {
+                    manual = true; // an address changed meanwhile must not take the form, and its “Save”, away
+                    oauthLogin();
+                  }}>
                     {oauthState === "done" || (saved?.auth === "oauth2" && saved.hasSecret) ? t("Sign in again") : t("Sign in with the browser")}
                   </button>
                   {#if oauthState === "done" || (saved?.auth === "oauth2" && saved.hasSecret)}<span class="ok-mark"><Icon name="check" size={13} /> {t("authorized")}</span>{/if}
@@ -856,7 +861,7 @@
 
         <div class="providers">
           {#if !providers.length}
-            <p class="none"><b>{t("The assistant is not set up")}</b> {t("Add a service or a program here below, test it, then save. You can add more than one and choose it each time from the assistant.")}</p>
+            <p class="none"><b>{t("The assistant is not set up")}</b> {t("Add a service or a program, test it, then save. With more than one, you choose in the assistant.")}</p>
           {/if}
           {#each providers as p (p.id)}
             {@const service = p.kind === "command" ? null : services.find((s) => s.kind === p.kind)}
@@ -911,7 +916,7 @@
                     {#if run.out.length}
                       <pre class="console">{#each run.out as o}<span class:log={o.err}>{#each linkParts(o.text) as part}{#if part.url}<button class="link" title={t("Open in the browser")} onclick={() => api.openLink(part.text).catch((e) => app.notify(errorText(e), "error"))}>{part.text}</button>{:else}{part.text}{/if}{/each}</span>{/each}</pre>
                     {/if}
-                    {#if run.error}<div class="tstatus">{run.error}</div>{:else if run.ok}<div class="tstatus">✓ {t("It works")}</div>{/if}
+                    {#if run.error}<div class="tstatus">{run.error}</div>{:else if run.ok}<div class="tstatus"><Icon name="check" size={13} stroke={2} /> {t("It works")}</div>{/if}
                     {#if run.running && /\{prompt(_file)?\}/.test(p.command)}
                       <div class="reply">
                         <input
@@ -1056,12 +1061,12 @@
 
         <div class="about">
           <div>
-            <b>{t("Motion & Animations")}</b>
-            <small>{t("Choose how interface animations and transitions behave throughout the application. Until you change it, this follows the system.")}</small>
+            <b>{t("Motion")}</b>
+            <small>{t("Animations and transitions. Follows the system until you choose here.")}</small>
           </div>
-          <div class="segmented small motion" role="group" aria-label={t("Motion & Animations")}>
-            <button class:on={motion === "smooth"} aria-pressed={motion === "smooth"} onclick={() => chooseMotion("smooth")}>{t("Smooth animations")}</button>
-            <button class:on={motion === "reduced"} aria-pressed={motion === "reduced"} onclick={() => chooseMotion("reduced")}>{t("Reduced motion")}</button>
+          <div class="segmented small motion" role="group" aria-label={t("Motion")}>
+            <button class:on={motion === "smooth"} aria-pressed={motion === "smooth"} onclick={() => chooseMotion("smooth")}>{t("motion|Smooth")}</button>
+            <button class:on={motion === "reduced"} aria-pressed={motion === "reduced"} onclick={() => chooseMotion("reduced")}>{t("motion|Reduced")}</button>
           </div>
         </div>
 
@@ -1128,15 +1133,15 @@
       {/if}
     </div>
 
+    <!-- the quick sign-in has its buttons in the page: no empty bar under it -->
+    {#if !(tab === "account" && quick && !saved)}
     <footer>
       {#if tab === "account"}
         {#if saved && !firstRun}
           <button class="btn danger" disabled={busy} onclick={deleteAccount}>{t("Remove account")}</button>
           <div class="grow"></div>
         {/if}
-        {#if quick}
-          {#if busy}<div class="spinner"></div>{/if}
-        {:else}
+        {#if !quick}
           <button class="btn" disabled={busy} onclick={testAccount}>{#if busy}<div class="spinner"></div>{/if} {t("Verify")}</button>
           <button class="btn primary" disabled={busy} onclick={saveAccount}>{saved ? t("Save") : t("Add")}</button>
         {/if}
@@ -1147,6 +1152,7 @@
         {#if !firstRun}<button class="btn primary" onclick={close}>{t("Done")}</button>{/if}
       {/if}
     </footer>
+    {/if}
   </div>
 </div>
 
@@ -1199,6 +1205,9 @@
     font-weight: 500;
     color: var(--text-2);
   }
+  .segmented button:hover:not(.on):not(:disabled) {
+    color: var(--text);
+  }
   .segmented button.on {
     background: var(--bg-elevated);
     color: var(--text);
@@ -1235,14 +1244,14 @@
   .chip {
     height: 24px;
     padding: 0 12px;
-    border-radius: 12px;
+    border-radius: 8px;
     background: var(--bg-input);
     box-shadow: inset 0 0 0 1px var(--separator-strong);
     font-size: 12px;
     font-weight: 500;
   }
   .chip:hover {
-    background: var(--bg-selected-muted);
+    background: color-mix(in srgb, var(--text) 8%, var(--bg-input));
   }
   .hint {
     text-align: center;
@@ -1286,7 +1295,7 @@
     border-radius: 8px;
     background: var(--danger-soft);
     color: var(--danger);
-    font-size: 12.5px;
+    font-size: 12px;
     white-space: pre-wrap;
     user-select: text;
     -webkit-user-select: text;
@@ -1298,7 +1307,7 @@
   .intro {
     margin: 0 0 14px;
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: 12px;
   }
   .intro summary {
     width: fit-content;
@@ -1370,24 +1379,25 @@
     align-items: center;
     gap: 8px;
   }
+  /* plain words after the state: only the state and a warning carry colour */
+  .risk::before {
+    content: "·";
+    margin-right: 8px;
+    color: var(--text-3);
+  }
   .risk {
     flex-shrink: 0;
     font-size: 12px;
     font-weight: 500;
-    padding: 1px 7px;
-    border-radius: 5px;
   }
   .risk.safe {
-    color: var(--success);
-    background: color-mix(in oklch, var(--success) 13%, transparent);
+    color: var(--text-2);
   }
   .risk.agentic {
     color: var(--warning);
-    background: color-mix(in oklch, var(--warning) 13%, transparent);
   }
   .risk.unknown {
     color: var(--text-2);
-    background: var(--bg-selected-muted);
   }
   .providers {
     display: flex;
@@ -1488,7 +1498,7 @@
     align-items: center;
     gap: 6px;
     margin-bottom: 12px;
-    font-size: 12.5px;
+    font-size: 12px;
     color: var(--text-2);
   }
   .detected .chip {
@@ -1631,7 +1641,7 @@
   }
   .acc-txt b {
     font-weight: 600;
-    font-size: 12.5px;
+    font-size: 12px;
   }
   .acc-txt small {
     color: var(--text-2);
@@ -1675,7 +1685,7 @@
   .btn.big {
     height: 34px;
     padding: 0 18px;
-    font-size: 13.5px;
+    font-size: 13px;
   }
   .setup {
     display: flex;
@@ -1685,7 +1695,7 @@
     padding: 12px 14px;
     border-radius: 10px;
     background: var(--bg-selected-muted);
-    font-size: 12.5px;
+    font-size: 12px;
     line-height: 1.45;
   }
   .setup p,
@@ -1696,7 +1706,8 @@
     padding-left: 18px;
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    /* lines of 24 px: two links in two steps are not too close to hit */
+    gap: 7px;
   }
   .setup .reply {
     align-self: stretch;
@@ -1729,7 +1740,7 @@
     display: flex;
     align-items: center;
     gap: 7px;
-    font-size: 12.5px;
+    font-size: 12px;
     color: var(--text-2);
   }
   .check input {
@@ -1826,14 +1837,10 @@
   .pill {
     font-size: 12px;
     font-weight: 500;
-    padding: 1px 7px;
-    border-radius: 99px;
     color: var(--text-2);
-    background: var(--bg-selected-muted);
   }
   .pill.on {
     color: var(--success);
-    background: color-mix(in oklch, var(--success) 13%, transparent);
   }
   .warn-inline {
     color: var(--warning);

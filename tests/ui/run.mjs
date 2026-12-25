@@ -230,6 +230,8 @@ describe("the interface", { concurrency: WINDOWS * 2, skip }, () => {
       return d.querySelector("h1") && d.defaultView.getComputedStyle(d.querySelector("h1")).color;
     });
     const mapped = await title();
+    // the conversation above the message is still sliding in, and would move the button from under the pointer
+    await b.settle();
     await press(b, "Original colors", ".reader");
     await b.until(() => {
       const d = document.querySelector(".reader iframe").contentDocument;
@@ -1221,17 +1223,17 @@ describe("the interface", { concurrency: WINDOWS * 2, skip }, () => {
   // ---------- zoom ----------
   ui("motion: smooth or reduced, applied at once and remembered", "dark", async (b) => {
     const now = () => b.js(() => document.documentElement.dataset.motion);
-    const pressed = () => b.js(() => [...document.querySelectorAll('[aria-label="Motion & Animations"] button')].map((e) => [e.innerText, e.getAttribute("aria-pressed")]));
+    const pressed = () => b.js(() => [...document.querySelectorAll('[aria-label="Motion"] button')].map((e) => [e.innerText, e.getAttribute("aria-pressed")]));
     // how long the entrance of a window and the answer of a button last, in ms
     const times = () => b.js(() => [getComputedStyle(document.querySelector(".sheet")).animationDuration, getComputedStyle(document.querySelector(".tb-btn")).transitionDuration.split(",")[0]].map((s) => parseFloat(s) * 1000));
     await b.load();
     assert.equal(await now(), "smooth");
     await settings(b, "General");
-    assert.deepEqual(await pressed(), [["Smooth animations", "true"], ["Reduced motion", "false"]]);
+    assert.deepEqual(await pressed(), [["Smooth", "true"], ["Reduced", "false"]]);
     assert.deepEqual(await times(), [200, 160]); // the color a button had fades; the new one is there at once
-    await press(b, "Reduced motion");
+    await press(b, "Reduced");
     assert.equal(await now(), "reduced");
-    assert.deepEqual(await pressed(), [["Smooth animations", "false"], ["Reduced motion", "true"]]);
+    assert.deepEqual(await pressed(), [["Smooth", "false"], ["Reduced", "true"]]);
     assert.ok((await times()).every((ms) => ms < 1));
     // the choice is still there after a restart, and everything opens and closes as before
     await b.load("reset=0");
@@ -1241,7 +1243,7 @@ describe("the interface", { concurrency: WINDOWS * 2, skip }, () => {
     await b.keys(KEY.esc);
     await goes(b, ".palette");
     await settings(b, "General");
-    await press(b, "Smooth animations");
+    await press(b, "Smooth");
     assert.equal(await now(), "smooth");
     assert.equal(await b.js(() => localStorage.getItem("motion")), null, "the system's own choice is not an exception");
   });
@@ -1291,6 +1293,28 @@ describe("the interface", { concurrency: WINDOWS * 2, skip }, () => {
     await zoom(1);
     await b.resize(1320, 840);
     await b.until(() => window.__mock.zoom > 1.3);
+  });
+  ui("the all-day events that are over look over, those still running do not", "light", async (b) => {
+    await b.load();
+    await b.keys(KEY.ctrl, "2");
+    await appears(b, ".hours");
+    // last week, so that the day of the run does not matter
+    await b.js(() => {
+      const events = window.__mock.events();
+      const sample = events.find((e) => e.allDay && e.title === "Sunny all day");
+      const midnight = (days) => new Date(new Date().setHours(0, 0, 0, 0)).setDate(new Date().getDate() + days);
+      for (const [title, from, to] of [["Over", -7, -6], ["Running", -7, 2]]) {
+        events.push({ ...sample, id: title, uid: title, href: "/" + title, title, start: midnight(from), end: midnight(to), occurrence: midnight(from) });
+      }
+    });
+    await press(b, "Refresh", ".rail");
+    await b.keys(KEY.left);
+    const past = (title) => b.until((t) => {
+      const e = [...document.querySelectorAll(".chip.allday")].find((x) => x.innerText.trim() === t);
+      return e && [e.classList.contains("past")];
+    }, title);
+    assert.deepEqual(await past("Over"), [true]);
+    assert.deepEqual(await past("Running"), [false]);
   });
   ui("the window of an event stays inside the app, also when it grows", "light", async (b) => {
     const inside = () => b.js(() => {
@@ -1465,6 +1489,21 @@ describe("the interface, with the keyboard", { skip }, () => {
     await b.keys(KEY.enter);
     await goes(b, ".toast");
     await b.until(() => document.activeElement.closest(".palette"));
+  });
+  ui("a sign-in from the full form leaves the account to add, also if the address becomes a Gmail one meanwhile", "dark", async (b) => {
+    await b.load("accounts=0");
+    await fill(b, "#f-email", "alex@studio.example");
+    await appears(b, "#f-user");
+    await press(b, "OAuth2");
+    await fill(b, "#f-cid", "client");
+    await press(b, "Sign in with the browser");
+    await b.until(() => window.__mock.authorize);
+    await fill(b, "#f-email", "alex@gmail.com");
+    await b.js(() => void window.__mock.authorize());
+    await b.until(() => /Access authorized/.test(document.querySelector("[role=dialog]").innerText));
+    assert.match(await text(b, "[role=dialog]"), /Access authorized\. Press “Add” to store it\./);
+    assert.equal(await text(b, "[role=dialog] footer .btn.primary"), "Add");
+    assert.equal((await calls(b, "save_account")).length, 0);
   });
   ui("the ring is on the controls of a window, not around it", "dark", async (b) => {
     const ring = () => b.js(() => [document.activeElement.getAttribute("role"), getComputedStyle(document.activeElement).outlineStyle]);

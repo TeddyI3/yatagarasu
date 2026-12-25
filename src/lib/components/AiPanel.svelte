@@ -154,7 +154,7 @@
 
 <aside class="panel" aria-label={t("Assistant")}>
   <div class="top">
-    <span class="title ai-gradient-text">{t("Assistant")}</span>
+    <span class="title">{t("Assistant")}</span>
     {#if providers.length > 1}
       <select class="provider" value={report.provider?.id} onchange={(e) => (chosen = e.currentTarget.value)} title={t("AI provider")} aria-label={t("AI provider")}>
         {#each providers as p (p.id)}
@@ -287,7 +287,7 @@
     border-bottom: 0.5px solid var(--separator);
   }
   .title {
-    font-weight: 700;
+    font-weight: 600;
     font-size: 14px;
     flex: 1;
   }
@@ -318,7 +318,7 @@
   }
   .hint {
     color: var(--text-2);
-    font-size: 12.5px;
+    font-size: 12px;
     margin: 0;
   }
   .hint summary {
@@ -345,17 +345,17 @@
     gap: 5px;
     height: 26px;
     padding: 0 10px;
-    border-radius: 13px;
+    border-radius: 8px;
     font-size: 12px;
     font-weight: 500;
     background: var(--bg-elevated);
     box-shadow: inset 0 0 0 1px var(--separator-strong);
   }
   .chip :global(svg) {
-    color: var(--ai-3);
+    color: var(--accent-text);
   }
   .chip:hover:not(:disabled) {
-    background: var(--bg-hover);
+    background: color-mix(in srgb, var(--text) 7%, transparent);
   }
   .chip:disabled {
     opacity: 0.5;
@@ -366,7 +366,7 @@
     background: var(--accent);
     color: var(--accent-fg);
     padding: 7px 12px;
-    border-radius: 16px 16px 4px 16px;
+    border-radius: 12px;
     font-size: 13px;
     white-space: pre-wrap;
     user-select: text;
@@ -382,17 +382,12 @@
   .card.streaming::before {
     content: "";
     position: absolute;
-    inset: -1px;
-    border-radius: 13px;
-    padding: 1.5px;
-    background: linear-gradient(110deg, var(--ai-1), var(--ai-2), var(--ai-3), var(--ai-4));
+    inset: 0;
+    border-radius: 12px;
+    border: 1.5px solid var(--accent);
     /* opacity only: animated by the compositor, without repainting the border on every frame */
     animation: glow 1.2s ease-in-out infinite alternate;
     will-change: opacity;
-    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
-    mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
-    -webkit-mask-composite: xor;
-    mask-composite: exclude;
     pointer-events: none;
   }
   @keyframes glow {
@@ -413,7 +408,7 @@
     margin-bottom: 6px;
   }
   .card-head :global(svg) {
-    color: var(--ai-3);
+    color: var(--accent-text);
   }
   .spinner.small {
     width: 10px;
@@ -453,7 +448,7 @@
     gap: 6px;
     margin: 10px;
     padding: 6px 6px 6px 12px;
-    border-radius: 18px;
+    border-radius: 12px;
     background: var(--bg-elevated);
     box-shadow: 0 0 0 1px var(--field-edge);
   }

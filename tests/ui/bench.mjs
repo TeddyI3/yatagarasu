@@ -3,15 +3,16 @@
 // WebKitGTK's test browser, the same engine as the app on Linux. It has its own home folder and
 // D-Bus session: nothing opens on your screen, and your mail and settings are not involved.
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build, preview } from "vite";
 import { open } from "./driver.mjs";
 
 export const repo = fileURLToPath(new URL("../..", import.meta.url));
-/** everything the tests write (ignored by git) */
+/** what the tests leave: pictures, logs, the built interface (ignored by git) */
 export const out = repo + "tests/ui/out/";
 
 const BROWSER = ["/usr/lib/webkit2gtk-4.1/MiniBrowser", "/usr/libexec/webkit2gtk-4.1/MiniBrowser", "/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/MiniBrowser"].find(existsSync);
@@ -27,7 +28,6 @@ const busConfig = (dir) => `<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bu
   <policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy>
 </busconfig>`;
 
-let count = 0;
 const freePort = () => new Promise((ok) => {
   const s = createServer().listen(0, "127.0.0.1", () => {
     const { port } = s.address();
@@ -57,7 +57,8 @@ async function serve() {
  */
 export async function bench({ dark = 1, light = 1 } = {}) {
   mkdirSync(out, { recursive: true });
-  const home = `${out}run-${process.pid}-${count++}`;
+  // not in `out`: the path of a socket may have 107 characters at most, and the repository may be deep
+  const home = mkdtempSync(tmpdir() + "/yata-ui-");
   mkdirSync(home + "/run", { recursive: true });
   chmodSync(home + "/run", 0o700);
   writeFileSync(home + "/bus.conf", busConfig(home + "/run"));
@@ -84,7 +85,9 @@ export async function bench({ dark = 1, light = 1 } = {}) {
       /* already gone */
     }
   };
-  process.once("exit", kill);
+  const clean = () => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  // also when interrupted, or when a window did not open
+  process.once("exit", () => (kill(), clean()));
   for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => process.exit(1));
 
   const [site] = await Promise.all([
@@ -132,7 +135,7 @@ export async function bench({ dark = 1, light = 1 } = {}) {
       const gone = session.exitCode === null && new Promise((ok) => session.once("exit", ok));
       kill();
       await gone;
-      rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      clean();
     },
   };
 }

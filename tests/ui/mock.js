@@ -308,6 +308,8 @@
     diagnostics: async () => "Yatagarasu\nLinux",
     test_account: async () => "IMAP and SMTP work",
     save_account: async ({ input }) => ({ id: input.account.id, inKeyring: true }),
+    // the browser is open until window.__mock.authorize()
+    oauth_connect: () => new Promise((ok) => (window.__mock.authorize = ok)),
     delete_account: async ({ id }) => void accounts.splice(accounts.findIndex((a) => a.id === id), 1),
     "plugin:event|listen": async ({ event: name, handler }) => {
       const id = next++;

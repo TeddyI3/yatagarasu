@@ -318,9 +318,10 @@ export function relativeTime(ev: CalEvent, now: number): { text: string; live: b
   return null;
 }
 
-/** "Tuesday, 22 December 2026" */
+/** "Tuesday, 22 December 2026"; capital first letter in every language */
 export function eventDay(ev: CalEvent) {
-  return new Date(ev.start).toLocaleDateString(locale, { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+  const day = new Date(ev.start).toLocaleDateString(locale, { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+  return day.charAt(0).toLocaleUpperCase(locale) + day.slice(1);
 }
 
 /** "10:00 – 11:30", "All day", "24 – 26 Dec". */

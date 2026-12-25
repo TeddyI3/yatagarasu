@@ -353,7 +353,7 @@ test refuses other values in the components. Only `transform` and `opacity` move
 height: folding an account in the sidebar, and a message that opens (`Unfold.svelte`: its header is there at once, lines
 take the place of a text that needs more than a moment, then the card grows once to the height of the message, or to the
 end of the window if it is longer; going quickly through the list nothing moves). What is under the pointer changes color
-at once and fades when the pointer leaves: `transition: background-color var(--motion-leave)`, the rest is in `app.css`. Settings → General → Motion & Animations has two options, Smooth animations and Reduced motion.
+at once and fades when the pointer leaves: `transition: background-color var(--motion-leave)`, the rest is in `app.css`. Settings → General → Motion has two options, Smooth and Reduced.
 Until one is picked the app follows the system's "reduce motion", also while it is open; a choice that differs from the
 system's wins over it and is remembered; picking what the system asks for goes back to following it.
 Do not put blurred shadows on something as tall as an email: without the GPU they are drawn again at every frame.

@@ -428,8 +428,7 @@
           {:else if app.triageFilter}
             {t("No messages in this category")}
           {:else}
-            <b>{t("All caught up")}</b>
-            <span>{t("No messages here.")}</span>
+            <b>{t("No messages")}</b>
           {/if}
         </div>
       {/if}

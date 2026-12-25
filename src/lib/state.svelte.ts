@@ -1215,7 +1215,7 @@ class AppState {
         ? tn("{0} message moved to Trash", "{0} messages moved to Trash", n)
         : role === "archive"
           ? tn("{0} message archived", "{0} messages archived", n)
-          : tn("{0} message moved to Spam", "{0} messages moved to Spam", n),
+          : tn("{0} message moved to Junk", "{0} messages moved to Junk", n),
     );
   }
 
@@ -1366,7 +1366,7 @@ class AppState {
 
   async moveTo(m: { account: string; folder: string; uid: number }, role: "trash" | "archive" | "junk") {
     const target = await this.roleTarget(m.account, role);
-    if (target) await this.moveToFolder(m, target, role === "trash" ? t("Moved to Trash") : role === "archive" ? t("Archived") : t("Moved to Spam"));
+    if (target) await this.moveToFolder(m, target, role === "trash" ? t("Moved to Trash") : role === "archive" ? t("Archived") : t("Moved to Junk"));
   }
 
   /** Path of the account's Trash/Archive/Junk folder (null after telling why). */
