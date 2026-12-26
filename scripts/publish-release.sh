@@ -37,6 +37,17 @@ platforms["linux-x86_64"] = platforms["linux-x86_64-appimage"];
 console.log(JSON.stringify({ version, notes: summary, pub_date: new Date().toISOString(), platforms }, null, 2));
 JS
 
-gh release create "$tag" --repo "$repo" --title "Yatagarasu $version" --notes-file "$notes" \
+if [[ ${1:-} == --dry-run ]]; then
+  echo "Verified $dir/latest.json (no publication)"
+  exit 0
+fi
+[[ $# == 0 ]] || exit 2
+target=()
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+  # Fail on existing tags, even when two publishers race.
+  gh api --method POST "repos/$repo/git/refs" -f ref="refs/tags/$tag" -f sha="${GITHUB_SHA:?}"
+  target=(--verify-tag)
+fi
+gh release create "$tag" "${target[@]}" --repo "$repo" --title "Yatagarasu $version" --notes-file "$notes" \
   "$appimage" "$deb" "$rpm" "$dir/latest.json" "$dir/SHA256SUMS"
 echo "Published: https://github.com/$repo/releases/tag/$tag"

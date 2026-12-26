@@ -12,39 +12,59 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-key=${TAURI_KEY:-$HOME/.tauri/yatagarasu-updater.key}
-[[ -f $key ]] || { echo "Signing key not found: $key" >&2; exit 1; }
+# CI uses separate runners. With no arguments build and sign as usual.
+mode=${1:-all}
+case "$mode" in
+  all|--build-only|--prepare-signer|--sign-only) ;;
+  *) echo "Usage: $0 [--build-only|--prepare-signer|--sign-only]" >&2; exit 2 ;;
+esac
 if ! git diff --quiet HEAD; then
   echo "There are uncommitted changes: packages are built from the commit, commit first." >&2
   exit 1
 fi
-if [[ -z ${TAURI_KEY_PASSWORD+set} ]]; then
-  read -rsp "Password of the signing key (empty if it has none): " TAURI_KEY_PASSWORD
-  echo
+if [[ $mode == all || $mode == --sign-only ]]; then
+  key=${TAURI_KEY:-$HOME/.tauri/yatagarasu-updater.key}
+  [[ -f $key ]] || { echo "Signing key not found: $key" >&2; exit 1; }
+  if [[ -z ${TAURI_KEY_PASSWORD+set} ]]; then
+    read -rsp "Password of the signing key (empty if it has none): " TAURI_KEY_PASSWORD
+    echo
+  fi
 fi
 
 version=$(node -p "require('./package.json').version")
 out=dist/$version
-rm -rf "$out" && mkdir -p "$out"
+[[ $version =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || exit 1
+if [[ $mode == all || $mode == --build-only ]]; then
+  rm -rf "$out" && mkdir -p "$out"
+fi
 
-lock() { node -p "require('./package-lock.json').packages['node_modules/$1'].$2"; }
-docker build -t yatagarasu-build \
-  --build-arg TAURI_CLI_VERSION="$(lock @tauri-apps/cli version)" \
-  --build-arg TAURI_CLI_INTEGRITY="$(lock @tauri-apps/cli integrity)" \
-  --build-arg TAURI_CLI_NATIVE_INTEGRITY="$(lock @tauri-apps/cli-linux-x64-gnu integrity)" \
-  packaging/linux
+if [[ $mode != --sign-only ]]; then
+  lock() { node -p "require('./package-lock.json').packages['node_modules/$1'].$2"; }
+  docker build -t yatagarasu-build \
+    --build-arg TAURI_CLI_VERSION="$(lock @tauri-apps/cli version)" \
+    --build-arg TAURI_CLI_INTEGRITY="$(lock @tauri-apps/cli integrity)" \
+    --build-arg TAURI_CLI_NATIVE_INTEGRITY="$(lock @tauri-apps/cli-linux-x64-gnu integrity)" \
+    packaging/linux
+fi
+if [[ $mode == --prepare-signer ]]; then exit 0; fi
 
-# 1. build, without the key
-git archive --format=tar HEAD | docker run --rm -i \
-  -v "$PWD/$out:/out" \
-  -e OWNER="$(id -u):$(id -g)" \
-  yatagarasu-build bash -euo pipefail -c '
-    tar -x -C /src
-    npm ci --ignore-scripts --no-audit --no-fund
-    node_modules/.bin/tauri build --config "{\"bundle\":{\"createUpdaterArtifacts\":false}}" -- --locked
-    b=/target/release/bundle
-    cp "$b"/appimage/*.AppImage "$b"/deb/*.deb "$b"/rpm/*.rpm /out/
-    chown -R "$OWNER" /out'
+if [[ $mode == all || $mode == --build-only ]]; then
+  # 1. build, without the key
+  git archive --format=tar HEAD | docker run --rm -i \
+    -v "$PWD/$out:/out" \
+    -e OWNER="$(id -u):$(id -g)" \
+    yatagarasu-build bash -euo pipefail -c '
+      tar -x -C /src
+      npm ci --ignore-scripts --no-audit --no-fund
+      node_modules/.bin/tauri build --config "{\"bundle\":{\"createUpdaterArtifacts\":false}}" -- --locked
+      b=/target/release/bundle
+      cp "$b"/appimage/*.AppImage "$b"/deb/*.deb "$b"/rpm/*.rpm /out/
+      chown -R "$OWNER" /out'
+fi
+if [[ $mode == --build-only ]]; then
+  sha256sum "$out"/*.AppImage "$out"/*.deb "$out"/*.rpm
+  exit 0
+fi
 
 # 2. sign, offline
 export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$TAURI_KEY_PASSWORD

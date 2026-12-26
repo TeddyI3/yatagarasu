@@ -1,0 +1,113 @@
+name: Release Linux
+run-name: Release Linux · ${{ inputs.mode }} · @${{ github.actor }}
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Operazione
+        type: choice
+        required: true
+        default: compila
+        options:
+          - compila
+          - prova-firma
+          - pubblica
+
+permissions:
+  contents: read
+concurrency:
+  group: yatagarasu-release-linux
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'TeddyI3/yatagarasu' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      artifact: ${{ steps.packages.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Controlla versione e note
+        id: version
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re, tomllib
+          v = json.load(open("package.json"))["version"]
+          assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", v), "Versione non valida"
+          lock = json.load(open("package-lock.json"))
+          assert v == lock["version"] == lock["packages"][""]["version"], "package-lock.json"
+          assert v == json.load(open("src-tauri/tauri.conf.json"))["version"], "tauri.conf.json"
+          cargo = tomllib.load(open("src-tauri/Cargo.toml","rb"))["package"]
+          assert v == cargo["version"], "Cargo.toml"
+          packages = tomllib.load(open("src-tauri/Cargo.lock","rb"))["package"]
+          assert any(p["name"] == cargo["name"] and p["version"] == v for p in packages), "Cargo.lock"
+          notes = pathlib.Path(f"packaging/release-notes/{v}.md").read_text()
+          assert any(p.strip() and not p.strip().startswith("#") for p in notes.split("\n\n")), "Manca il riepilogo"
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"version={v}", file=out)
+          PY
+      - name: Compila senza chiave
+        run: scripts/build-linux.sh --build-only
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: packages
+        with:
+          name: linux-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/${{ steps.version.outputs.version }}/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: ${{ inputs.mode }} v${{ needs.build.outputs.version }}
+    needs: build
+    if: github.ref == 'refs/heads/master' && (inputs.mode == 'prova-firma' || inputs.mode == 'pubblica')
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      RELEASES_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+          path: dist/${{ needs.build.outputs.version }}
+      - name: Controlla i pacchetti e prepara il container
+        run: |
+          cd "dist/$VERSION"
+          test "$(find . -mindepth 1 | wc -l)" -eq 3
+          for f in "Yatagarasu_${VERSION}_amd64.AppImage" "Yatagarasu_${VERSION}_amd64.deb" "Yatagarasu-$VERSION-1.x86_64.rpm"; do
+            [[ -f $f && ! -L $f && -s $f ]]
+          done
+          chmod +x ./*.AppImage
+          cd ../..
+          scripts/build-linux.sh --prepare-signer
+      - name: Firma offline e verifica le firme
+        env:
+          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${SIGNING_KEY:?Chiave assente nell’ambiente release}"
+          export TAURI_KEY
+          TAURI_KEY=$(mktemp "$RUNNER_TEMP/key.XXXXXX")
+          trap 'rm -f "$TAURI_KEY"' EXIT
+          printf '%s' "$SIGNING_KEY" > "$TAURI_KEY"
+          unset SIGNING_KEY
+          scripts/build-linux.sh --sign-only
+      - name: Verifica il manifest senza pubblicare
+        run: scripts/publish-release.sh --dry-run
+      - name: Pubblica il commit approvato
+        if: inputs.mode == 'pubblica'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/master" --jq .sha)" = "$GITHUB_SHA"
+          scripts/publish-release.sh
