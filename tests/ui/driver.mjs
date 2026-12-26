@@ -3,13 +3,14 @@ export const KEY = { shift: "\uE008", ctrl: "\uE009", alt: "\uE00A", meta: "\uE0
 
 /** Opens a window through the driver at `port`. */
 export async function open(port, { binary, args }) {
-  const call = async (method, path, body) => {
-    const r = await fetch(`http://127.0.0.1:${port}${path}`, { method, body: body && JSON.stringify(body), headers: { "content-type": "application/json" } });
+  const call = async (method, path, body, signal) => {
+    const r = await fetch(`http://127.0.0.1:${port}${path}`, { signal, method, body: body && JSON.stringify(body), headers: { "content-type": "application/json" } });
     const { value } = await r.json();
     if (value?.error) throw new Error(`${path.replace(/\/session\/[^/]+/, "")}: ${value.error}: ${value.message}`);
     return value;
   };
-  const { sessionId } = await call("POST", "/session", { capabilities: { alwaysMatch: { "webkitgtk:browserOptions": { binary, args } } } });
+  const { sessionId } = await call("POST", "/session", { capabilities: { alwaysMatch: { "webkitgtk:browserOptions": { binary, args } } } }, AbortSignal.timeout(30_000))
+    .catch((e) => { throw e.name === "TimeoutError" ? new Error("the browser driver did not open a window in 30 seconds") : e; });
   const post = (path, body = {}) => call("POST", `/session/${sessionId}${path}`, body);
   const mouse = (...actions) => post("/actions", { actions: [{ type: "pointer", id: "mouse", parameters: { pointerType: "mouse" }, actions }] });
 

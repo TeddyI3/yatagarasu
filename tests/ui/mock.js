@@ -4,6 +4,7 @@
 //
 // The query string picks the situation:
 //   accounts=0|1|2      how many accounts (2)          n=<rows>          messages in the inbox (45)
+//   auth=oauth2         the saved accounts sign in with OAuth2 (client ID "client")
 //   folders=many        60 more folders                body=<kind>       body of the newest message
 //   slow=<ms>           time to load a message         failget=<uid>     a message that does not load
 //   ai=ok|none|empty|missing|error|service             sandbox=0         no bubblewrap
@@ -28,7 +29,10 @@
     id, name, email, username: email,
     imapHost: "imap.example.com", imapPort: 993, imapSecurity: "tls",
     smtpHost: "smtp.example.com", smtpPort: 465, smtpSecurity: "tls",
-    auth: "password", oauth: null, signature: "", hasSecret: true, secretFallback: false,
+    signature: "", hasSecret: true, secretFallback: false,
+    ...(q.get("auth") === "oauth2"
+      ? { auth: "oauth2", oauth: { provider: "google", clientId: "client", clientSecret: null, authUrl: "", tokenUrl: "", scope: "" } }
+      : { auth: "password", oauth: null }),
   });
   const accounts = [account("acc1", "Alex Doe", "alex@example.com"), account("acc2", "Studio", "alex@studio.example")].slice(0, Number(q.get("accounts") ?? 2));
   const folder = (path, role, unread = 0, depth = 0) => ({ path, name: path.split("/").pop(), delimiter: "/", role, unread, depth });
@@ -205,6 +209,7 @@
 
   // ---------- commands ----------
   const nothing = async () => null;
+  let signIns = 0;
   /** ?name=acc1,acc2 or ?name=all; window.__mock.offline = "" brings the servers back */
   const among = (names, id) => names === "all" || names.split(",").includes(id);
   const server = async (id) => {
@@ -309,7 +314,9 @@
     test_account: async () => "IMAP and SMTP work",
     save_account: async ({ input }) => ({ id: input.account.id, inKeyring: true }),
     // the browser is open until window.__mock.authorize(), or until the sign-in is cancelled
-    oauth_connect: () => new Promise((ok, no) => Object.assign(window.__mock, { authorize: ok, refuse: no })),
+    // each authorized sign-in has its own number
+    oauth_connect: () => new Promise((ok, no) => Object.assign(window.__mock, { authorize: () => ok(++signIns), refuse: no })),
+    oauth_discard: nothing,
     oauth_cancel: async () => window.__mock.refuse?.("Sign-in cancelled"),
     delete_account: async ({ id }) => void accounts.splice(accounts.findIndex((a) => a.id === id), 1),
     "plugin:event|listen": async ({ event: name, handler }) => {

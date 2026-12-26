@@ -186,6 +186,9 @@ struct AccountInput {
     account: Account,
     /// `None` = keep the existing password (ignored for OAuth2)
     password: Option<String>,
+    /// ticket of the sign-in done in the form (OAuth2 only)
+    #[serde(default)]
+    sign_in: Option<u64>,
 }
 
 fn normalized(mut a: Account) -> Res<Account> {
@@ -235,10 +238,11 @@ async fn test_account(input: AccountInput) -> Res<String> {
     blocking(move || {
         let mut account = normalized(input.account)?;
         let fresh = input.password.filter(|p| !p.is_empty() && account.auth == AuthKind::Password);
-        let creds = match fresh {
-            Some(p) => mail::Creds::Password(p),
-            None if account.auth == AuthKind::Oauth2 && oauth::has_pending(&account.id) => mail::creds_for(&account)?,
-            None => {
+        let ticket = input.sign_in.filter(|_| account.auth == AuthKind::Oauth2);
+        let creds = match (fresh, ticket) {
+            (Some(p), _) => mail::Creds::Password(p),
+            (None, Some(t)) => mail::Creds::Bearer(oauth::pending_token(&account.id, t)?),
+            (None, None) => {
                 // saved credentials: only towards the same servers
                 let cfg = config::load();
                 let saved = cfg.account(&account.id).map_err(|_| missing_secret(&account.auth))?;
@@ -264,43 +268,110 @@ struct SavedAccount {
     in_keyring: bool,
 }
 
+/// The secret the form brings: a password typed, or the token of its sign-in.
+fn fresh_secret(password: Option<String>, sign_in: Option<u64>, account: &Account) -> Res<Option<String>> {
+    match account.auth {
+        AuthKind::Password => Ok(password.filter(|p| !p.is_empty())),
+        AuthKind::Oauth2 => sign_in
+            .map(|t| oauth::pending_refresh(&account.id, t).ok_or_else(|| missing_secret(&account.auth)))
+            .transpose(),
+    }
+}
+
+/// The new secret, or the existing one — the latter only if server, user and
+/// provider do not change (AUD-012).
+fn secret_to_save(fresh: Option<String>, prev: Option<&Account>, account: &Account) -> Res<String> {
+    match (fresh, prev) {
+        (Some(s), _) => Ok(s),
+        (None, Some(p)) if same_endpoint(p, account) => config::secret_for(p).map_err(|_| missing_secret(&account.auth)),
+        (None, _) => Err(missing_secret(&account.auth)),
+    }
+}
+
+/// What the keyring held for the account before a save.
+enum Before {
+    Secret(String),
+    /// new account, or its secret was in the file
+    Nothing,
+    /// there, but not readable now
+    Unknown,
+}
+
+/// Stores the secret, then lets `save` write the configuration (with the secret,
+/// if the keyring did not take it). The sign-in `draft_id` ends only once saved:
+/// otherwise the keyring goes back to how it was and Save can be retried.
+fn store_and_save(
+    draft_id: &str,
+    secret: String,
+    before: Before,
+    store: impl Fn(&str) -> bool,
+    delete: impl FnOnce(),
+    save: impl FnOnce(Option<String>) -> Res<()>,
+) -> Res<bool> {
+    let in_keyring = store(&secret);
+    if let Err(e) = save((!in_keyring).then_some(secret)) {
+        match before {
+            Before::Secret(old) if in_keyring => {
+                store(&old);
+            }
+            Before::Nothing if in_keyring => delete(),
+            _ => {}
+        }
+        return Err(e);
+    }
+    oauth::forget(draft_id);
+    Ok(in_keyring)
+}
+
+/// Writes secret and configuration; also says whether server or user changed.
+fn write_account(mut account: Account, fresh: Option<String>) -> Res<(SavedAccount, bool)> {
+    // from disk: the daemon may have rotated a refresh token kept in the file
+    let mut cfg = config::reload();
+    let draft_id = account.id.clone();
+    let previous = cfg.accounts.iter().position(|a| a.id == account.id && !a.id.is_empty());
+    if previous.is_none() {
+        account.id = config::new_account_id(&cfg.accounts);
+    }
+    let prev = previous.map(|i| cfg.accounts[i].clone());
+    let moved = prev.as_ref().is_some_and(|p| !same_endpoint(p, &account));
+    let secret = secret_to_save(fresh, prev.as_ref(), &account)?;
+    let before = match prev.as_ref().filter(|p| p.fallback_password.is_none()) {
+        Some(p) => config::secret_for(p).map_or(Before::Unknown, Before::Secret),
+        None => Before::Nothing,
+    };
+    let (id, written) = (account.id.clone(), account.clone());
+    let in_keyring = store_and_save(
+        &draft_id,
+        secret,
+        before,
+        |s| config::store_secret(&id, s),
+        || config::delete_secret(&written),
+        |fallback| {
+            account.fallback_password = fallback;
+            match previous {
+                Some(i) => cfg.accounts[i] = account.clone(),
+                None => cfg.accounts.push(account.clone()),
+            }
+            config::save(&cfg)
+        },
+    )?;
+    oauth::invalidate(&account.id);
+    calendar::forget(&account.id);
+    Ok((SavedAccount { id: account.id, in_keyring }, moved))
+}
+
 #[tauri::command]
 async fn save_account(app: AppHandle, input: AccountInput) -> Res<SavedAccount> {
     let saved = blocking(move || {
-        let mut cfg = config::load();
-        let mut account = normalized(input.account)?;
-        let draft_id = account.id.clone();
-        let previous = cfg.accounts.iter().position(|a| a.id == account.id && !a.id.is_empty());
-        if previous.is_none() {
-            account.id = config::new_account_id(&cfg.accounts);
+        let account = normalized(input.account)?;
+        // read before the locks, and left pending until the account is written
+        let fresh = fresh_secret(input.password, input.sign_in, &account)?;
+        if config::load().account(&account.id).is_ok_and(|a| a.auth == AuthKind::Oauth2) {
+            // the old access is not renewed while it is replaced
+            oauth::exclusive(&account.id.clone(), || write_account(account, fresh))
+        } else {
+            write_account(account, fresh)
         }
-        let prev = previous.map(|i| cfg.accounts[i].clone());
-        let moved = prev.as_ref().is_some_and(|p| !same_endpoint(p, &account));
-
-        // secret to save: new password, OAuth token just obtained, or the existing
-        // one — the latter only if server, user and provider do not change (AUD-012)
-        let fresh = match account.auth {
-            AuthKind::Password => input.password.filter(|p| !p.is_empty()),
-            AuthKind::Oauth2 => oauth::take_pending(&draft_id),
-        };
-        let secret = match (fresh, &prev) {
-            (Some(s), _) => s,
-            (None, Some(p)) if same_endpoint(p, &account) => config::secret_for(p).map_err(|_| missing_secret(&account.auth))?,
-            (None, _) => return Err(missing_secret(&account.auth)),
-        };
-        let in_keyring = config::store_secret(&account.id, &secret);
-        if !in_keyring {
-            account.fallback_password = Some(secret);
-        }
-        oauth::forget(&draft_id);
-        oauth::invalidate(&account.id);
-        calendar::forget(&account.id);
-        match previous {
-            Some(i) => cfg.accounts[i] = account.clone(),
-            None => cfg.accounts.push(account.clone()),
-        }
-        config::save(&cfg)?;
-        Ok((SavedAccount { id: account.id, in_keyring }, moved))
     })
     .await?;
     let (saved, moved) = saved;
@@ -356,7 +427,7 @@ async fn delete_account(app: AppHandle, id: String) -> Res<()> {
 /// OAuth2 sign-in in the system browser; the token stays pending until the
 /// account is saved.
 #[tauri::command]
-async fn oauth_connect(account: Account) -> Res<()> {
+async fn oauth_connect(account: Account) -> Res<u64> {
     blocking(move || {
         let settings = account.oauth.clone().ok_or_else(|| tr!("OAuth configuration missing"))?;
         oauth::authorize(&account.id, &settings, account.email.trim(), desktop::open_url)
@@ -406,6 +477,12 @@ async fn oauth_set_microsoft(app: AppHandle, client_id: String) -> Res<()> {
 #[tauri::command]
 fn oauth_cancel() {
     oauth::cancel();
+}
+
+/// The form that signed in was left without saving.
+#[tauri::command]
+fn oauth_discard(account_id: String, sign_in: u64) {
+    oauth::discard(&account_id, sign_in);
 }
 
 #[tauri::command]
@@ -1415,6 +1492,7 @@ pub fn run() {
             delete_account,
             oauth_connect,
             oauth_cancel,
+            oauth_discard,
             save_preferences,
             daemon_status,
             daemon_set_enabled,
@@ -1503,6 +1581,97 @@ mod tests {
         let o = |t: &str| Some(config::OAuthSettings { token_url: t.into(), client_id: "c".into(), ..Default::default() });
         let g = Account { auth: AuthKind::Oauth2, oauth: o("https://oauth2.googleapis.com/token"), ..a.clone() };
         assert!(!same_endpoint(&g, &Account { oauth: o("https://evil.test/token"), ..g.clone() }));
+    }
+
+    /// A saved OAuth account (secret in the file: the keyring is not touched) and the form on it.
+    fn signed_in(id: &str) -> (Account, Account) {
+        let oauth = config::OAuthSettings { provider: "custom".into(), client_id: "c".into(), auth_url: "https://a.test/auth".into(), token_url: "https://a.test/token".into(), ..Default::default() };
+        let prev = Account { id: id.into(), auth: AuthKind::Oauth2, oauth: Some(oauth), imap_host: "imap.a.test".into(), fallback_password: Some("SAVED".into()), ..Default::default() };
+        let form = normalized(prev.clone()).unwrap();
+        (prev, form)
+    }
+
+    #[test]
+    fn a_sign_in_left_behind_is_not_saved_by_a_rename() {
+        let (prev, mut form) = signed_in("lib-1");
+        oauth::plant("lib-1", 1, "NEW");
+        form.name = "Renamed".into();
+        // without the ticket the pending token is out of reach, discarded or not
+        for _ in 0..2 {
+            let fresh = fresh_secret(None, None, &form).unwrap();
+            assert_eq!(secret_to_save(fresh, Some(&prev), &form).unwrap(), "SAVED");
+            oauth::discard("lib-1", 1);
+        }
+        assert!(fresh_secret(None, Some(1), &form).is_err());
+    }
+
+    #[test]
+    fn the_ticket_chooses_the_new_secret() {
+        let (prev, form) = signed_in("lib-2");
+        oauth::plant("lib-2", 2, "NEW");
+        let fresh = fresh_secret(None, Some(2), &form).unwrap();
+        assert_eq!(secret_to_save(fresh, Some(&prev), &form).unwrap(), "NEW");
+        assert_eq!(fresh_secret(None, Some(3), &form).unwrap_err(), missing_secret(&AuthKind::Oauth2));
+        oauth::forget("lib-2");
+        assert_eq!(fresh_secret(None, Some(2), &form).unwrap_err(), missing_secret(&AuthKind::Oauth2));
+    }
+
+    #[test]
+    fn without_a_sign_in_the_secret_does_not_move_to_another_server() {
+        let (prev, mut form) = signed_in("lib-3");
+        form.imap_host = "evil.test".into();
+        assert!(secret_to_save(None, Some(&prev), &form).is_err());
+    }
+
+    /// `store_and_save` on a fake keyring holding `held`: what is left there, and the result.
+    fn save_on_fake_keyring(id: &str, held: Option<&str>, before: Before, works: bool) -> (Option<String>, Res<bool>) {
+        let keyring = std::cell::RefCell::new(held.map(str::to_string));
+        let done = store_and_save(
+            id,
+            "NEW".into(),
+            before,
+            |s| {
+                *keyring.borrow_mut() = Some(s.into());
+                true
+            },
+            || *keyring.borrow_mut() = None,
+            |fallback| {
+                assert_eq!(fallback, None);
+                if works { Ok(()) } else { Err("disk full".into()) }
+            },
+        );
+        (keyring.into_inner(), done)
+    }
+
+    #[test]
+    fn a_save_that_fails_leaves_the_keyring_and_the_sign_in() {
+        for (id, held, before, left) in [
+            ("lib-4", Some("OLD"), Before::Secret("OLD".into()), Some("OLD")),
+            ("lib-5", None, Before::Nothing, None),
+            // one that was there but could not be read is not deleted
+            ("lib-6", Some("OLD"), Before::Unknown, Some("NEW")),
+        ] {
+            oauth::plant(id, 4, "NEW");
+            let (now, done) = save_on_fake_keyring(id, held, before, false);
+            assert_eq!(done.unwrap_err(), "disk full");
+            assert_eq!(now.as_deref(), left);
+            assert_eq!(oauth::pending_refresh(id, 4).as_deref(), Some("NEW"), "Save can be retried");
+            let (now, done) = save_on_fake_keyring(id, held, Before::Nothing, true);
+            assert!(done.unwrap());
+            assert_eq!(now.as_deref(), Some("NEW"));
+            assert_eq!(oauth::pending_refresh(id, 4), None);
+        }
+    }
+
+    #[test]
+    fn without_a_keyring_the_secret_goes_to_the_file() {
+        let mut written = None;
+        let done = store_and_save("lib-7", "NEW".into(), Before::Nothing, |_| false, || panic!("nothing stored"), |f| {
+            written = f;
+            Err("disk full".into())
+        });
+        assert!(done.is_err());
+        assert_eq!(written.as_deref(), Some("NEW"));
     }
 
     fn service(id: &str, kind: &str, endpoint: &str) -> AiProvider {

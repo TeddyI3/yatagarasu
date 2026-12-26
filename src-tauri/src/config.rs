@@ -184,24 +184,51 @@ pub fn load() -> AppConfig {
     if let Some(c) = memory().read().unwrap_or_else(|p| p.into_inner()).as_ref() {
         return c.clone();
     }
-    let cfg = load_from_disk();
+    let cfg = load_from_disk().unwrap_or_default();
     *memory().write().unwrap_or_else(|p| p.into_inner()) = Some(cfg.clone());
     cfg
 }
 
 /// Re-reads the configuration from disk (used by the background daemon after
 /// the GUI updates accounts or preferences, and before saving a rotated
-/// fallback OAuth refresh token).
+/// fallback OAuth refresh token). A file that cannot be read does not replace
+/// what is in memory: the next save would write it back without the accounts.
 pub fn reload() -> AppConfig {
     known_secrets().lock().unwrap_or_else(|p| p.into_inner()).clear();
-    let cfg = load_from_disk();
-    *memory().write().unwrap_or_else(|p| p.into_inner()) = Some(cfg.clone());
+    let disk = load_from_disk();
+    let mut memory = memory().write().unwrap_or_else(|p| p.into_inner());
+    let cfg = reloaded(disk, memory.take());
+    *memory = Some(cfg.clone());
     cfg
 }
 
-fn load_from_disk() -> AppConfig {
-    let mut cfg: AppConfig = match config_path().ok().and_then(|p| fs::read_to_string(p).ok()) {
-        Some(s) => serde_json::from_str(&s).unwrap_or_default(),
+/// The configuration as it is on disk, without replacing the one in memory: a
+/// save made meanwhile stays in it.
+pub fn on_disk() -> AppConfig {
+    load_from_disk().unwrap_or_else(load)
+}
+
+fn reloaded(disk: Option<AppConfig>, memory: Option<AppConfig>) -> AppConfig {
+    disk.or(memory).unwrap_or_default()
+}
+
+/// The text of the file: `Ok(None)` if there is none yet, an error if it is there but cannot be read.
+fn read_config(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// `None` if the file is there but cannot be read or is damaged.
+fn load_from_disk() -> Option<AppConfig> {
+    let text = match config_path() {
+        Ok(p) => read_config(&p).ok()?,
+        Err(_) => None,
+    };
+    let mut cfg: AppConfig = match text {
+        Some(s) => serde_json::from_str(&s).ok()?,
         // first run: suggest the AI CLI that is on the computer
         None => {
             let p = crate::ai::default_provider();
@@ -225,7 +252,7 @@ fn load_from_disk() -> AppConfig {
     if crate::ai::upgrade_legacy(&mut cfg.providers) || dropped {
         let _ = save(&cfg);
     }
-    cfg
+    Some(cfg)
 }
 
 /// Atomic write: temporary file created with 0600 permissions, then `rename`.
@@ -413,5 +440,25 @@ impl AppConfig {
     pub fn delete_ai_key(&mut self, provider_id: &str) {
         vault::delete(&ai_keyring_user(provider_id));
         self.ai_keys.remove(provider_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_config_that_cannot_be_read_does_not_drop_the_accounts() {
+        let with = |id: &str| AppConfig { accounts: vec![Account { id: id.into(), ..Default::default() }], ..Default::default() };
+        let ids = |c: AppConfig| c.accounts.into_iter().map(|a| a.id).collect::<Vec<_>>();
+        assert_eq!(ids(reloaded(None, Some(with("acc1")))), ["acc1"]);
+        assert_eq!(ids(reloaded(Some(with("acc2")), Some(with("acc1")))), ["acc2"]);
+        assert!(reloaded(None, None).accounts.is_empty());
+
+        let dir = std::env::temp_dir().join(format!("yata-config-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(read_config(&dir.join("absent.json")).unwrap().is_none());
+        assert!(read_config(&dir).is_err()); // it is there, but it is not a file
+        fs::remove_dir(&dir).unwrap();
     }
 }

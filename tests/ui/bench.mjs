@@ -90,15 +90,30 @@ export async function bench({ dark = 1, light = 1 } = {}) {
   process.once("exit", () => (kill(), clean()));
   for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => process.exit(1));
 
+  const serving = serve();
+  const deadline = Date.now() + 10_000;
+  let closed = false;
+  /** Leaves nothing open: what stays open keeps the process of the tests alive. */
+  const close = async () => {
+    closed = true;
+    const gone = session.exitCode === null && session.signalCode === null && new Promise((ok) => session.once("exit", ok));
+    kill();
+    await gone;
+    await serving.then((site) => site.close(), () => {}); // it may still be building
+    clean();
+  };
+
   const [site] = await Promise.all([
-    serve(),
+    serving,
     ...windows.map(async (w) => {
-      for (let i = 0; ; i++) {
-        if (await fetch(`http://127.0.0.1:${w.port}/status`).then((r) => r.ok, () => false)) break;
-        if (i > 200) throw new Error(`the browser driver did not start: see ${out}bench.log`);
+      while (!closed) {
+        if (await fetch(`http://127.0.0.1:${w.port}/status`, { signal: AbortSignal.timeout(2000) }).then((r) => r.ok, () => false)) break;
+        if (Date.now() > deadline) throw new Error(`the browser driver did not start: see ${out}bench.log`);
         await new Promise((r) => setTimeout(r, 50));
       }
-      Object.assign(w, await open(w.port, { binary: BROWSER, args: ["--automation"] }));
+      Object.assign(w, await open(w.port, { binary: BROWSER, args: ["--automation"] }).catch((e) => {
+        throw new Error(`${e.message}: see ${out}bench.log`);
+      }));
       await w.resize(1320, 840);
       /** Loads the app in the situation described (mock.js), and waits until it can be used. */
       w.load = async (situation = "") => {
@@ -106,7 +121,10 @@ export async function bench({ dark = 1, light = 1 } = {}) {
         await w.until(() => document.querySelectorAll(".list .item").length > 3 || document.querySelector(".hours, .cell, .rail ~ * [role=dialog], [role=dialog], .list [role=alert]"));
       };
     }),
-  ]);
+  ]).catch(async (e) => {
+    await close();
+    throw e;
+  });
 
   const idle = [...windows], queue = [];
   return {
@@ -131,11 +149,7 @@ export async function bench({ dark = 1, light = 1 } = {}) {
     },
     async stop() {
       await Promise.all(windows.map((w) => w.close().catch(() => {})));
-      await site.close();
-      const gone = session.exitCode === null && new Promise((ok) => session.once("exit", ok));
-      kill();
-      await gone;
-      clean();
+      await close();
     },
   };
 }

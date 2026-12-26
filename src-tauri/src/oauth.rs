@@ -13,10 +13,7 @@ use std::{
     collections::HashMap,
     io::{Read, Write},
     net::TcpListener,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex, OnceLock,
-    },
+    sync::{Mutex, MutexGuard, OnceLock},
     time::{Duration, Instant},
 };
 use url::Url;
@@ -261,34 +258,86 @@ fn cache() -> &'static Mutex<HashMap<String, Cached>> {
     C.get_or_init(Default::default)
 }
 
-/// Refresh tokens obtained but not saved yet (account being edited).
-fn pending() -> &'static Mutex<HashMap<String, String>> {
-    static P: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-    P.get_or_init(Default::default)
+/// Sign-ins authorized in the settings and not saved yet: apart from the saved
+/// account, and reachable only with the ticket `authorize` returned.
+#[derive(Default)]
+struct SignIns {
+    /// number of the last sign-in started or cancelled: only that one can end
+    attempt: u64,
+    pending: HashMap<String, Pending>,
+}
+
+struct Pending {
+    ticket: u64,
+    refresh: String,
+    access: Option<Cached>,
+    /// as authorized: the token is renewed only where it was issued
+    settings: OAuthSettings,
+}
+
+/// A leaf lock, like the one of the cache: never both held, nor across I/O.
+fn sign_ins() -> MutexGuard<'static, SignIns> {
+    static S: OnceLock<Mutex<SignIns>> = OnceLock::new();
+    S.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn cached(token: String, expires_in: u64) -> Cached {
+    Cached { token, until: Instant::now() + Duration::from_secs(expires_in.saturating_sub(60).max(30)) }
 }
 
 fn remember(account_id: &str, access: String, expires_in: u64) {
-    let until = Instant::now() + Duration::from_secs(expires_in.saturating_sub(60).max(30));
-    cache().lock().unwrap().insert(account_id.to_string(), Cached { token: access, until });
+    cache().lock().unwrap().insert(account_id.to_string(), cached(access, expires_in));
 }
 
-/// Discards the cached access token (e.g. rejected by the server).
+/// Discards the cached access tokens (e.g. rejected by the server).
 pub fn invalidate(account_id: &str) {
     cache().lock().unwrap().remove(account_id);
+    if let Some(p) = sign_ins().pending.get_mut(account_id) {
+        p.access = None;
+    }
 }
 
 pub fn forget(account_id: &str) {
     cache().lock().unwrap().remove(account_id);
-    pending().lock().unwrap().remove(account_id);
+    sign_ins().pending.remove(account_id);
 }
 
-/// Refresh token waiting to be saved (after `authorize`).
-pub fn take_pending(account_id: &str) -> Option<String> {
-    pending().lock().unwrap().remove(account_id)
+/// Drops the sign-in with this ticket; a newer one stays.
+pub fn discard(account_id: &str, ticket: u64) {
+    let mut s = sign_ins();
+    if s.pending.get(account_id).is_some_and(|p| p.ticket == ticket) {
+        s.pending.remove(account_id);
+    }
 }
 
-pub fn has_pending(account_id: &str) -> bool {
-    pending().lock().unwrap().contains_key(account_id)
+/// Refresh token waiting to be saved (after `authorize`); it stays pending.
+pub fn pending_refresh(account_id: &str, ticket: u64) -> Option<String> {
+    sign_ins().pending.get(account_id).filter(|p| p.ticket == ticket).map(|p| p.refresh.clone())
+}
+
+/// Access token of a sign-in not saved yet: never the one of the saved account.
+pub fn pending_token(account_id: &str, ticket: u64) -> Result<String, String> {
+    let gone = || tr!("Sign-in required: press “Sign in” in the settings");
+    let (refresh, settings) = {
+        let s = sign_ins();
+        let p = s.pending.get(account_id).filter(|p| p.ticket == ticket).ok_or_else(gone)?;
+        if let Some(c) = p.access.as_ref().filter(|c| c.until > Instant::now()) {
+            return Ok(c.token.clone());
+        }
+        (p.refresh.clone(), p.settings.clone())
+    };
+    let (access, expires, rotated) = token_request(&settings, &[("grant_type", "refresh_token"), ("refresh_token", &refresh)])
+        .map_err(|e| tr!("{0}\nSign in again from the account settings.", e))?;
+    let mut s = sign_ins();
+    // discarded or replaced meanwhile: nothing comes back
+    let p = s.pending.get_mut(account_id).filter(|p| p.ticket == ticket).ok_or_else(gone)?;
+    if p.refresh == refresh {
+        p.access = Some(cached(access.clone(), expires));
+        if let Some(r) = rotated {
+            p.refresh = r;
+        }
+    }
+    Ok(access)
 }
 
 fn cached_token(account_id: &str) -> Option<String> {
@@ -338,6 +387,38 @@ fn cross_process_lock(_account_id: &str) -> Option<std::fs::File> {
     None
 }
 
+/// Runs `f` while no token of the account is being renewed, here or in the
+/// daemon. `f` must not call `access_token`.
+pub fn exclusive<T>(account_id: &str, f: impl FnOnce() -> T) -> T {
+    let lock = refresh_lock(account_id);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let _file_guard = cross_process_lock(account_id);
+    f()
+}
+
+/// Whether the secret saved for `now` belongs to the sign-in `then` asks with.
+fn same_sign_in(now: &Account, then: &Account) -> bool {
+    let issuer = |a: &Account| {
+        a.oauth.as_ref().map(|o| {
+            // an empty URL or client ID is the preset's
+            let o = normalize(o).unwrap_or_else(|_| o.clone());
+            (o.token_url.trim().to_string(), o.client_id.trim().to_string())
+        })
+    };
+    now.auth == then.auth && now.username.trim() == then.username.trim() && issuer(now) == issuer(then)
+}
+
+/// The account that says where the secret is now, in the file or in the keyring:
+/// the one on disk, if there is one. Saved anew while a renewal waited, it may be
+/// of another sign-in: its secret does not go where the old one was issued.
+fn secret_holder<'a>(now: Option<&'a Account>, then: &'a Account) -> Result<&'a Account, String> {
+    match now {
+        Some(a) if !same_sign_in(a, then) => Err(tr!("Sign-in required: press “Sign in” in the settings")),
+        Some(a) => Ok(a),
+        None => Ok(then),
+    }
+}
+
 /// Valid access token for the account (renewed with the refresh token if expired).
 pub fn access_token(account: &Account) -> Result<String, String> {
     if let Some(t) = cached_token(&account.id) {
@@ -350,28 +431,17 @@ pub fn access_token(account: &Account) -> Result<String, String> {
         return Ok(t);
     }
     let settings = normalize(account.oauth.as_ref().ok_or_else(|| tr!("OAuth configuration missing"))?)?;
-    let refresh = match pending().lock().unwrap().get(&account.id).cloned() {
-        Some(r) => r,
-        None => {
-            if account.fallback_password.is_some() {
-                config::reload()
-                    .account(&account.id)
-                    .ok()
-                    .and_then(|a| a.fallback_password.clone())
-                    .or_else(|| account.fallback_password.clone())
-                    .ok_or_else(|| tr!("Sign-in required: press “Sign in” in the settings"))?
-            } else {
-                config::secret_for(account).map_err(|_| tr!("Sign-in required: press “Sign in” in the settings"))?
-            }
-        }
+    let cfg = config::on_disk();
+    let holder = secret_holder(cfg.account(&account.id).ok(), account)?;
+    let refresh = match &holder.fallback_password {
+        Some(r) => r.clone(),
+        None => config::secret_for(holder).map_err(|_| tr!("Sign-in required: press “Sign in” in the settings"))?,
     };
     let (access, expires, rotated) = token_request(&settings, &[("grant_type", "refresh_token"), ("refresh_token", &refresh)])
         .map_err(|e| tr!("{0}\nSign in again from the account settings.", e))?;
     if let Some(new_refresh) = rotated.filter(|r| r != &refresh) {
         // some providers rotate the refresh token: save the new one
-        if has_pending(&account.id) {
-            pending().lock().unwrap().insert(account.id.clone(), new_refresh);
-        } else if account.fallback_password.is_some() || !config::store_secret(&account.id, &new_refresh) {
+        if holder.fallback_password.is_some() || !config::store_secret(&account.id, &new_refresh) {
             let mut cfg = config::reload();
             if let Some(a) = cfg.accounts.iter_mut().find(|a| a.id == account.id) {
                 a.fallback_password = Some(new_refresh);
@@ -385,10 +455,8 @@ pub fn access_token(account: &Account) -> Result<String, String> {
 
 // ---------- browser flow ----------
 
-static CANCEL: AtomicBool = AtomicBool::new(false);
-
 pub fn cancel() {
-    CANCEL.store(true, Ordering::SeqCst);
+    sign_ins().attempt += 1;
 }
 
 fn query_param(url: &Url, key: &str) -> Option<String> {
@@ -421,15 +489,20 @@ fn respond(mut stream: std::net::TcpStream, ok: bool) {
 }
 
 /// Opens the browser on the consent page, waits for the redirect on loopback and
-/// exchanges the code. The refresh token stays "pending" until the account is saved.
+/// exchanges the code. The refresh token stays "pending" until the account is
+/// saved; the returned ticket is needed to use it.
 pub fn authorize(
     account_id: &str,
     settings: &OAuthSettings,
     login_hint: &str,
     open: impl FnOnce(&str) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let s = normalize(settings)?;
-    CANCEL.store(false, Ordering::SeqCst);
+    let ticket = {
+        let mut ins = sign_ins();
+        ins.attempt += 1;
+        ins.attempt
+    };
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let redirect = format!("http://127.0.0.1:{}/", listener.local_addr().map_err(|e| e.to_string())?.port());
@@ -459,7 +532,7 @@ pub fn authorize(
 
     let deadline = Instant::now() + FLOW_TIMEOUT;
     let code = loop {
-        if CANCEL.load(Ordering::SeqCst) {
+        if sign_ins().attempt != ticket {
             return Err(tr!("Sign-in cancelled"));
         }
         if Instant::now() > deadline {
@@ -523,9 +596,21 @@ pub fn authorize(
         ],
     )?;
     let refresh = refresh.ok_or_else(|| tr!("The provider did not return a refresh token (offline access is needed)"))?;
-    remember(account_id, access, expires);
-    pending().lock().unwrap().insert(account_id.to_string(), refresh);
-    Ok(())
+    // checked and inserted under one lock: after `cancel` returns, nothing more goes in
+    let mut ins = sign_ins();
+    if ins.attempt != ticket {
+        return Err(tr!("Sign-in cancelled"));
+    }
+    ins.pending.insert(account_id.to_string(), Pending { ticket, refresh, access: Some(cached(access, expires)), settings: s });
+    Ok(ticket)
+}
+
+/// A sign-in without the browser, with a ticket of the test's choosing: the
+/// shared attempt number stays as it is.
+#[cfg(test)]
+pub(crate) fn plant(account_id: &str, ticket: u64, refresh: &str) {
+    let p = Pending { ticket, refresh: refresh.into(), access: None, settings: Default::default() };
+    sign_ins().pending.insert(account_id.into(), p);
 }
 
 /// SASL XOAUTH2 string (not encoded).
@@ -575,16 +660,18 @@ mod tests {
         assert!(g.scope.starts_with("https://mail.google.com/"));
     }
 
-    /// Full flow against a fake local OAuth server: the "browser" follows the
-    /// redirect, the code is exchanged with PKCE verification, then the refresh.
-    #[test]
-    fn full_flow_with_pkce_and_refresh() {
+    /// The attempt number is one for the whole app: sign-ins are tried one test at a time.
+    fn serial() -> MutexGuard<'static, ()> {
+        static M: Mutex<()> = Mutex::new(());
+        M.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// A fake local OAuth token endpoint: `answer` turns the form into the JSON reply.
+    fn server(mut answer: impl FnMut(HashMap<String, String>) -> String + Send + 'static) -> OAuthSettings {
         let srv = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = srv.local_addr().unwrap().port();
-        let (tx, rx) = mpsc::channel::<String>();
         std::thread::spawn(move || {
-            let mut challenge = String::new();
-            for stream in srv.incoming().take(2) {
+            for stream in srv.incoming() {
                 let mut s = stream.unwrap();
                 let mut buf = vec![0u8; 16384];
                 let mut len = 0;
@@ -600,51 +687,215 @@ mod tests {
                     }
                 }
                 let body = String::from_utf8_lossy(&buf[..len]).split("\r\n\r\n").nth(1).unwrap().to_string();
-                let form: HashMap<String, String> = url::form_urlencoded::parse(body.as_bytes()).into_owned().collect();
-                let json = if form["grant_type"] == "authorization_code" {
-                    challenge = rx.recv().unwrap();
-                    let calc = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(form["code_verifier"].as_bytes()));
-                    assert_eq!(calc, challenge, "invalid PKCE");
-                    assert_eq!(form["code"], "CODE123");
-                    r#"{"access_token":"AT1","expires_in":1,"refresh_token":"RT1"}"#
-                } else {
-                    assert_eq!(form["refresh_token"], "RT1");
-                    r#"{"access_token":"AT2","expires_in":3600}"#
-                };
+                let json = answer(url::form_urlencoded::parse(body.as_bytes()).into_owned().collect());
                 let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}", json.len());
             }
-            let _ = challenge;
         });
-
-        let settings = OAuthSettings {
+        OAuthSettings {
             provider: "custom".into(),
             client_id: "client".into(),
             client_secret: None,
             auth_url: format!("http://127.0.0.1:{port}/auth"),
             token_url: format!("http://127.0.0.1:{port}/token"),
             scope: "mail".into(),
-        };
-        authorize("t1", &settings, "u@example.test", |auth| {
+        }
+    }
+
+    /// Gives RT1 for the code, then AT2 for RT1.
+    fn plain() -> OAuthSettings {
+        server(|form| {
+            if form["grant_type"] == "authorization_code" {
+                r#"{"access_token":"AT1","expires_in":3600,"refresh_token":"RT1"}"#.into()
+            } else {
+                assert_eq!(form["refresh_token"], "RT1");
+                r#"{"access_token":"AT2","expires_in":3600}"#.into()
+            }
+        })
+    }
+
+    /// The "browser" follows the redirect.
+    fn browser(auth: &str) -> Result<(), String> {
+        let u = Url::parse(auth).unwrap();
+        let redirect = query_param(&u, "redirect_uri").unwrap();
+        let state = query_param(&u, "state").unwrap();
+        std::thread::spawn(move || {
+            // unrelated request with the wrong state: must be ignored
+            let _ = ureq::get(&format!("{redirect}?code=EVIL&state=wrong")).call();
+            let _ = ureq::get(&format!("{redirect}?code=CODE123&state={state}")).call();
+        });
+        Ok(())
+    }
+
+    fn sign_in(id: &str, s: &OAuthSettings) -> Result<u64, String> {
+        authorize(id, s, "u@example.test", browser)
+    }
+
+    /// A saved account, its refresh token in the file: the keyring is not touched.
+    fn saved(id: &str, s: &OAuthSettings) -> Account {
+        Account { id: id.into(), oauth: Some(s.clone()), fallback_password: Some("SAVED".into()), ..Default::default() }
+    }
+
+    fn is_pending(id: &str) -> bool {
+        sign_ins().pending.contains_key(id)
+    }
+
+    #[test]
+    fn full_flow_with_pkce_and_refresh() {
+        let _one = serial();
+        let (tx, rx) = mpsc::channel::<String>();
+        let settings = server(move |form| {
+            if form["grant_type"] == "authorization_code" {
+                let calc = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(form["code_verifier"].as_bytes()));
+                assert_eq!(calc, rx.recv().unwrap(), "invalid PKCE");
+                assert_eq!(form["code"], "CODE123");
+                r#"{"access_token":"AT1","expires_in":3600,"refresh_token":"RT1"}"#.into()
+            } else {
+                assert_eq!(form["refresh_token"], "RT1");
+                r#"{"access_token":"AT2","expires_in":3600}"#.into()
+            }
+        });
+        let ticket = authorize("t1", &settings, "u@example.test", |auth| {
             let u = Url::parse(auth).unwrap();
             assert_eq!(query_param(&u, "code_challenge_method").as_deref(), Some("S256"));
             tx.send(query_param(&u, "code_challenge").unwrap()).unwrap();
-            let redirect = query_param(&u, "redirect_uri").unwrap();
-            let state = query_param(&u, "state").unwrap();
-            std::thread::spawn(move || {
-                // unrelated request with the wrong state: must be ignored
-                let _ = ureq::get(&format!("{redirect}?code=EVIL&state=wrong")).call();
-                let _ = ureq::get(&format!("{redirect}?code=CODE123&state={state}")).call();
-            });
-            Ok(())
+            browser(auth)
         })
         .unwrap();
-        assert!(has_pending("t1"));
-        let account = Account { id: "t1".into(), oauth: Some(settings), ..Default::default() };
-        // expires_in=1 → expired immediately (at least 30 s of margin): force the refresh
-        cache().lock().unwrap().remove("t1");
-        assert_eq!(access_token(&account).unwrap(), "AT2");
-        assert_eq!(access_token(&account).unwrap(), "AT2"); // from the cache
+        assert_eq!(cached_token("t1"), None, "nothing for the saved account");
+        assert_eq!(pending_token("t1", ticket).unwrap(), "AT1");
+        invalidate("t1");
+        assert_eq!(pending_token("t1", ticket).unwrap(), "AT2");
+        assert_eq!(pending_token("t1", ticket).unwrap(), "AT2"); // kept
+        assert_eq!(cached_token("t1"), None);
         forget("t1");
+        assert!(!is_pending("t1"));
+    }
+
+    #[test]
+    fn a_pending_sign_in_leaves_the_saved_account_alone() {
+        let _one = serial();
+        let settings = server(|form| {
+            if form["grant_type"] == "authorization_code" {
+                r#"{"access_token":"NEW","expires_in":3600,"refresh_token":"RT1"}"#.into()
+            } else {
+                assert_eq!(form["refresh_token"], "SAVED");
+                r#"{"access_token":"OLD2","expires_in":3600,"refresh_token":"ROTATED"}"#.into()
+            }
+        });
+        let ticket = sign_in("t2", &settings).unwrap();
+        let account = saved("t2", &settings);
+        remember("t2", "OLD".into(), 3600);
+        assert_eq!(access_token(&account).unwrap(), "OLD");
+        cache().lock().unwrap().remove("t2");
+        assert_eq!(access_token(&account).unwrap(), "OLD2");
+        assert_eq!(pending_refresh("t2", ticket).as_deref(), Some("RT1"));
+        forget("t2");
+    }
+
+    #[test]
+    fn cancel_during_the_token_exchange_leaves_nothing() {
+        let _one = serial();
+        let settings = server(|_| {
+            cancel();
+            r#"{"access_token":"AT1","expires_in":3600,"refresh_token":"RT1"}"#.into()
+        });
+        assert_eq!(sign_in("t3", &settings).unwrap_err(), tr!("Sign-in cancelled"));
+        assert!(!is_pending("t3"));
+    }
+
+    #[test]
+    fn a_newer_sign_in_supersedes_the_older() {
+        let _one = serial();
+        let settings = plain();
+        let mut newer = 0;
+        let older = authorize("t4", &settings, "", |_| {
+            newer = sign_in("t4", &settings)?;
+            Ok(())
+        });
+        assert_eq!(older.unwrap_err(), tr!("Sign-in cancelled"));
+        assert_eq!(pending_refresh("t4", newer).as_deref(), Some("RT1"));
+        forget("t4");
+    }
+
+    #[test]
+    fn only_the_ticket_reads_or_discards_a_sign_in() {
+        let _one = serial();
+        let settings = plain();
+        let old = sign_in("t5", &settings).unwrap();
+        let new = sign_in("t5", &settings).unwrap();
+        discard("t5", old);
+        assert_eq!(pending_refresh("t5", new).as_deref(), Some("RT1"));
+        for (id, ticket) in [("t5", old), ("other", new)] {
+            assert_eq!(pending_refresh(id, ticket), None);
+            assert!(pending_token(id, ticket).is_err());
+        }
+        discard("t5", new);
+        assert!(!is_pending("t5"));
+        assert!(pending_token("t5", new).is_err());
+    }
+
+    #[test]
+    fn a_sign_in_discarded_during_its_renewal_stays_discarded() {
+        let _one = serial();
+        let held = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let ticket = held.clone();
+        let settings = server(move |form| {
+            if form["grant_type"] == "refresh_token" {
+                discard("t6", ticket.load(std::sync::atomic::Ordering::SeqCst));
+            }
+            r#"{"access_token":"AT","expires_in":3600,"refresh_token":"RT1"}"#.into()
+        });
+        let ticket = sign_in("t6", &settings).unwrap();
+        held.store(ticket, std::sync::atomic::Ordering::SeqCst);
+        invalidate("t6");
+        assert!(pending_token("t6", ticket).is_err());
+        assert!(!is_pending("t6"));
+    }
+
+    #[test]
+    fn exclusive_waits_for_a_renewal_in_flight() {
+        let (asked, at_server) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let settings = server(move |_| {
+            asked.send(()).unwrap();
+            released.recv().unwrap();
+            r#"{"access_token":"AT","expires_in":3600}"#.into()
+        });
+        let account = saved("t7", &settings);
+        let renewal = std::thread::spawn(move || access_token(&account));
+        at_server.recv().unwrap();
+        let (done, is_done) = mpsc::channel();
+        std::thread::spawn(move || exclusive("t7", || done.send(cached_token("t7")).unwrap()));
+        assert!(is_done.recv_timeout(Duration::from_millis(200)).is_err(), "ran during the renewal");
+        release.send(()).unwrap();
+        assert_eq!(is_done.recv_timeout(Duration::from_secs(5)).unwrap().as_deref(), Some("AT"));
+        assert_eq!(renewal.join().unwrap().unwrap(), "AT");
+        forget("t7");
+    }
+
+    #[test]
+    fn a_secret_saved_anew_is_not_for_the_old_sign_in() {
+        let oauth = OAuthSettings { provider: "google".into(), client_id: "c".into(), ..Default::default() };
+        let then = Account { auth: config::AuthKind::Oauth2, username: "u".into(), oauth: Some(oauth.clone()), ..Default::default() };
+        let with = |f: fn(&mut OAuthSettings)| {
+            let mut o = oauth.clone();
+            f(&mut o);
+            Account { oauth: Some(o), ..then.clone() }
+        };
+        assert!(same_sign_in(&then, &then));
+        // the preset written out is not a change
+        assert!(same_sign_in(&with(|o| o.token_url = "https://oauth2.googleapis.com/token".into()), &then));
+        assert!(!same_sign_in(&with(|o| o.token_url = "https://other.test/token".into()), &then));
+        assert!(!same_sign_in(&with(|o| o.client_id = "other".into()), &then));
+        assert!(!same_sign_in(&Account { username: "other".into(), ..then.clone() }, &then));
+        assert!(!same_sign_in(&Account { auth: config::AuthKind::Password, ..then.clone() }, &then));
+
+        // the secret is looked for where the account keeps it now, not where it was
+        let in_file = Account { fallback_password: Some("OLD".into()), ..then.clone() };
+        assert!(secret_holder(Some(&then), &in_file).unwrap().fallback_password.is_none());
+        assert_eq!(secret_holder(Some(&in_file), &then).unwrap().fallback_password.as_deref(), Some("OLD"));
+        assert_eq!(secret_holder(None, &in_file).unwrap().fallback_password.as_deref(), Some("OLD"));
+        assert!(secret_holder(Some(&Account { username: "other".into(), ..then.clone() }), &then).is_err());
     }
 
     #[test]

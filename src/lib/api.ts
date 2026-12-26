@@ -291,13 +291,15 @@ export const api = {
   diagnostics: () => invoke<string>("diagnostics"),
   bootstrap: (limit: number, unifiedLimit: number) => invoke<Boot>("bootstrap", { limit, unifiedLimit }),
   getConfig: () => invoke<Config>("get_config"),
-  testAccount: (account: Account, password: string | null) =>
-    invoke<string>("test_account", { input: { account, password } }),
-  saveAccount: (account: Account, password: string | null) =>
-    invoke<{ id: string; inKeyring: boolean }>("save_account", { input: { account, password } }),
+  /** `signIn`: the ticket of the sign-in done for this account, if any */
+  testAccount: (account: Account, password: string | null, signIn: number | null) =>
+    invoke<string>("test_account", { input: { account, password, signIn } }),
+  saveAccount: (account: Account, password: string | null, signIn: number | null) =>
+    invoke<{ id: string; inKeyring: boolean }>("save_account", { input: { account, password, signIn } }),
   deleteAccount: (id: string) => invoke<void>("delete_account", { id }),
-  oauthConnect: (account: Account) => invoke<void>("oauth_connect", { account }),
+  oauthConnect: (account: Account) => invoke<number>("oauth_connect", { account }),
   oauthCancel: () => invoke<void>("oauth_cancel"),
+  oauthDiscard: (accountId: string, signIn: number) => invoke<void>("oauth_discard", { accountId, signIn }),
   oauthImportGoogle: () => invoke<boolean>("oauth_import_google"),
   oauthSetMicrosoft: (clientId: string) => invoke<void>("oauth_set_microsoft", { clientId }),
   savePreferences: (notifications: boolean, alerts: boolean) => invoke<void>("save_preferences", { notifications, alerts }),

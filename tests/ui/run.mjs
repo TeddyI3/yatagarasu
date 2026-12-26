@@ -1548,6 +1548,64 @@ describe("the interface, with the keyboard", { skip }, () => {
     await authorize(b);
     assert.equal((await savedAs(b))[0], "balex@gmail.com");
   });
+  /** where the window and what is in it are, once still */
+  const layout = async (b) => {
+    await b.settle();
+    return b.js(() => {
+      const box = (css, of) => {
+        const { top, left, width, height } = of.getBoundingClientRect();
+        return { css, top, left, width, height };
+      };
+      const label = document.createRange();
+      label.selectNodeContents([...document.querySelector(".quick .btn.primary").childNodes].findLast((n) => n.nodeType === 3 && n.textContent.trim()));
+      return [...["[role=dialog]", "#f-email", ".quick .btn.primary", ".alt"].map((css) => box(css, document.querySelector(css))), box("its label", label)];
+    });
+  };
+  for (const [address, service] of [["alex@gmail.com", "Google"], ["alex@outlook.com", "Microsoft"]])
+    for (const [where, accounts] of [["first run", 0], ["Add account", 1]])
+      ui(`the ${service} sign-in from ${where} keeps the window and what is in it where they are`, "dark", async (b) => {
+        await b.load(`accounts=${accounts}&oauth=1`);
+        if (accounts) {
+          await settings(b);
+          await press(b, "Add account");
+        }
+        await fill(b, "#f-email", address);
+        await appears(b, ".quick .btn.primary");
+        const idle = await layout(b);
+        const signIn = async () => {
+          await b.js(() => void (window.__mock.authorize = null));
+          await press(b, `Sign in with ${service}`);
+          await b.until(() => window.__mock.authorize);
+        };
+        await signIn();
+        assert.deepEqual(await layout(b), idle, "waiting");
+        assert.equal((await text(b, "[role=dialog]")).split("Complete the sign-in in the browser…").length, 2, "said once");
+        assert.equal(await text(b, "[role=dialog] [role=status]"), "Complete the sign-in in the browser…");
+        await press(b, "Cancel");
+        await b.until(() => /Sign-in cancelled/.test(document.querySelector("[role=dialog] [role=alert]")?.innerText));
+        assert.deepEqual(await layout(b), idle, "cancelled");
+        // the account is still being saved
+        await b.js(() => {
+          const { invoke } = window.__TAURI_INTERNALS__;
+          window.__TAURI_INTERNALS__.invoke = (name, args) => (name === "save_account" ? new Promise(() => {}) : invoke(name, args));
+        });
+        await signIn();
+        await authorize(b);
+        await b.until(() => /Access authorized\./.test(document.querySelector("[role=dialog] [role=status]")?.innerText));
+        assert.deepEqual(await layout(b), idle, "authorized and saving");
+      });
+  ui("a long sign-in error is shown whole", "dark", async (b) => {
+    await signingIn(b);
+    const reason = "The server refused the authorization. ".repeat(12).trim();
+    await b.js((r) => window.__mock.refuse(r), reason);
+    await appears(b, "[role=dialog] [role=alert]");
+    await b.settle();
+    assert.equal(await text(b, "[role=dialog] [role=alert]"), reason);
+    assert.ok(await b.js(() => {
+      const e = document.querySelector("[role=dialog] [role=alert]");
+      return e.scrollHeight <= e.clientHeight && e.scrollWidth <= e.clientWidth && e.getBoundingClientRect().bottom <= document.querySelector(".alt").getBoundingClientRect().top - 4;
+    }), "nothing cut or covered");
+  });
   ui("a sign-in left for another account saves neither, also if it was authorized just then", "dark", async (b) => {
     await signingIn(b, "accounts=1");
     await b.js(() => void (window.__mock.refuse = null)); // the cancel comes too late
@@ -1558,6 +1616,7 @@ describe("the interface, with the keyboard", { skip }, () => {
     await b.settle();
     assert.equal((await calls(b, "save_account")).length, 0);
     assert.equal(await there(b, "[role=dialog] .status"), false, "and says nothing on the other account");
+    assert.deepEqual((await calls(b, "oauth_discard")).map((c) => c.signIn), [1], "the late access is thrown away");
   });
   ui("a sign-in left by closing the window saves nothing, also if it was authorized just then", "dark", async (b) => {
     await signingIn(b, "accounts=1");
@@ -1569,6 +1628,7 @@ describe("the interface, with the keyboard", { skip }, () => {
     await authorize(b);
     await b.settle();
     assert.equal((await calls(b, "save_account")).length, 0);
+    assert.deepEqual((await calls(b, "oauth_discard")).map((c) => c.signIn), [1], "the late access is thrown away");
   });
   ui("an account already there is authorized and saved with its own address", "dark", async (b) => {
     await b.load("accounts=1&oauth=1");
@@ -1635,6 +1695,85 @@ describe("the interface, with the keyboard", { skip }, () => {
     await authorized(b);
     await press(b, "Add", "[role=dialog] footer");
     assert.equal((await savedAs(b))[0], "balex@studio.example");
+  });
+  /** “Sign in again” on a saved OAuth account, with the browser open */
+  const signingInAgain = async (b) => {
+    await b.load("accounts=2&auth=oauth2");
+    await settings(b);
+    await press(b, "Sign in again");
+    await b.until(() => window.__mock.authorize);
+  };
+  /** the same as far as the browser, a second time on the same form */
+  const anotherSignIn = async (b) => {
+    await b.js(() => void (window.__mock.authorize = null));
+    await press(b, "Sign in again");
+    await b.until(() => window.__mock.authorize);
+  };
+  const sent = async (b, name) => {
+    await b.until((n) => window.__calls.some(([c]) => c === n), name);
+    return (await calls(b, name)).map((c) => c.input.signIn);
+  };
+  const rename = async (b) => {
+    await fill(b, "#f-name", "Renamed");
+    await press(b, "Save", "[role=dialog] footer");
+  };
+  ui("a new sign-in on a saved account is saved with it", "dark", async (b) => {
+    await signingInAgain(b);
+    await authorized(b);
+    await press(b, "Save", "[role=dialog] footer");
+    assert.deepEqual(await sent(b, "save_account"), [1]);
+  });
+  ui("a sign-in not saved is discarded on choosing another account", "dark", async (b) => {
+    await signingInAgain(b);
+    await authorized(b);
+    await b.click(".acc-list .acc:nth-child(2)");
+    await b.until(() => document.querySelector(".acc-list .acc:nth-child(2)").getAttribute("aria-current") === "true");
+    await b.click(".acc-list .acc");
+    await b.until(() => document.querySelector(".acc-list .acc").getAttribute("aria-current") === "true");
+    assert.deepEqual(await calls(b, "oauth_discard"), [{ accountId: "acc1", signIn: 1 }]);
+    await rename(b);
+    assert.deepEqual(await sent(b, "save_account"), [null]);
+    assert.doesNotMatch(await text(b, "body"), /Discard/);
+  });
+  ui("a sign-in not saved is discarded on closing Settings", "dark", async (b) => {
+    await signingInAgain(b);
+    await authorized(b);
+    await press(b, "Close", "[role=dialog]");
+    await goes(b, "#f-email");
+    assert.deepEqual(await calls(b, "oauth_discard"), [{ accountId: "acc1", signIn: 1 }]);
+    await settings(b);
+    await rename(b);
+    assert.deepEqual(await sent(b, "save_account"), [null]);
+  });
+  ui("a second sign-in that is cancelled keeps the first", "dark", async (b) => {
+    await signingInAgain(b);
+    await authorized(b);
+    await anotherSignIn(b);
+    await press(b, "Cancel sign-in");
+    await b.until(() => /Sign-in cancelled/.test(document.querySelector("[role=dialog] [role=alert]")?.innerText));
+    await press(b, "Save", "[role=dialog] footer");
+    assert.deepEqual(await sent(b, "save_account"), [1]);
+  });
+  ui("leaving during a second sign-in cancels it and discards the first", "dark", async (b) => {
+    await signingInAgain(b);
+    await authorized(b);
+    await anotherSignIn(b);
+    await press(b, "Close", "[role=dialog]");
+    await goes(b, "#f-email");
+    assert.equal((await calls(b, "oauth_cancel")).length, 1);
+    assert.deepEqual(await calls(b, "oauth_discard"), [{ accountId: "acc1", signIn: 1 }]);
+  });
+  ui("the connection check uses the sign-in only until the form is left", "dark", async (b) => {
+    await signingInAgain(b);
+    await authorized(b);
+    await press(b, "Verify", "[role=dialog] footer");
+    assert.deepEqual(await sent(b, "test_account"), [1]);
+    await b.click(".acc-list .acc:nth-child(2)");
+    await b.click(".acc-list .acc");
+    await b.until(() => document.querySelector(".acc-list .acc").getAttribute("aria-current") === "true");
+    await press(b, "Verify", "[role=dialog] footer");
+    await b.until(() => window.__calls.filter(([c]) => c === "test_account").length === 2);
+    assert.deepEqual(await sent(b, "test_account"), [1, null]);
   });
   ui("the ring is on the controls of a window, not around it", "dark", async (b) => {
     const ring = () => b.js(() => [document.activeElement.getAttribute("role"), getComputedStyle(document.activeElement).outlineStyle]);
