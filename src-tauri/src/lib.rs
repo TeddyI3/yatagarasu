@@ -326,13 +326,12 @@ fn store_and_save(
 /// Writes secret and configuration; also says whether server or user changed.
 fn write_account(mut account: Account, fresh: Option<String>) -> Res<(SavedAccount, bool)> {
     // from disk: the daemon may have rotated a refresh token kept in the file
-    let mut cfg = config::reload();
+    let cfg = config::reload();
     let draft_id = account.id.clone();
-    let previous = cfg.accounts.iter().position(|a| a.id == account.id && !a.id.is_empty());
-    if previous.is_none() {
+    let prev = cfg.accounts.iter().find(|a| a.id == account.id && !a.id.is_empty()).cloned();
+    if prev.is_none() {
         account.id = config::new_account_id(&cfg.accounts);
     }
-    let prev = previous.map(|i| cfg.accounts[i].clone());
     let moved = prev.as_ref().is_some_and(|p| !same_endpoint(p, &account));
     let secret = secret_to_save(fresh, prev.as_ref(), &account)?;
     let before = match prev.as_ref().filter(|p| p.fallback_password.is_none()) {
@@ -348,16 +347,42 @@ fn write_account(mut account: Account, fresh: Option<String>) -> Res<(SavedAccou
         || config::delete_secret(&written),
         |fallback| {
             account.fallback_password = fallback;
-            match previous {
-                Some(i) => cfg.accounts[i] = account.clone(),
-                None => cfg.accounts.push(account.clone()),
-            }
-            config::save(&cfg)
+            config::update(|cfg| {
+                match cfg.accounts.iter_mut().find(|a| a.id == account.id) {
+                    Some(a) => *a = account.clone(),
+                    None => cfg.accounts.push(account.clone()),
+                }
+                Ok(())
+            })
         },
     )?;
     oauth::invalidate(&account.id);
     calendar::forget(&account.id);
     Ok((SavedAccount { id: account.id, in_keyring }, moved))
+}
+
+/// Accounts are added, changed and removed one at a time, and not while the
+/// access of that account is being renewed.
+fn changing_account<T>(id: &str, f: impl FnOnce() -> T) -> T {
+    static CHANGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = CHANGING.lock().unwrap_or_else(|p| p.into_inner());
+    if config::load().account(id).is_ok_and(|a| a.auth == AuthKind::Oauth2) { oauth::exclusive(id, f) } else { f() }
+}
+
+/// `None` if there was no such account.
+fn remove_account(id: &str) -> Res<Option<Account>> {
+    changing_account(id, || {
+        let removed = config::update(|cfg| {
+            let i = cfg.accounts.iter().position(|a| a.id == id);
+            Ok(i.map(|i| cfg.accounts.remove(i)))
+        })?;
+        if let Some(a) = &removed {
+            config::delete_secret(a);
+            oauth::forget(&a.id);
+            calendar::forget(&a.id);
+        }
+        Ok(removed)
+    })
 }
 
 #[tauri::command]
@@ -366,12 +391,7 @@ async fn save_account(app: AppHandle, input: AccountInput) -> Res<SavedAccount> 
         let account = normalized(input.account)?;
         // read before the locks, and left pending until the account is written
         let fresh = fresh_secret(input.password, input.sign_in, &account)?;
-        if config::load().account(&account.id).is_ok_and(|a| a.auth == AuthKind::Oauth2) {
-            // the old access is not renewed while it is replaced
-            oauth::exclusive(&account.id.clone(), || write_account(account, fresh))
-        } else {
-            write_account(account, fresh)
-        }
+        changing_account(&account.id.clone(), || write_account(account, fresh))
     })
     .await?;
     let (saved, moved) = saved;
@@ -397,17 +417,7 @@ async fn save_account(app: AppHandle, input: AccountInput) -> Res<SavedAccount> 
 #[tauri::command]
 async fn delete_account(app: AppHandle, id: String) -> Res<()> {
     let id2 = id.clone();
-    blocking(move || {
-        let mut cfg = config::load();
-        let Some(i) = cfg.accounts.iter().position(|a| a.id == id2) else { return Ok(()) };
-        let removed = cfg.accounts.remove(i);
-        config::save(&cfg)?;
-        config::delete_secret(&removed);
-        oauth::forget(&removed.id);
-        calendar::forget(&removed.id);
-        Ok(())
-    })
-    .await?;
+    blocking(move || remove_account(&id2)).await?;
     let (app2, id2) = (app.clone(), id.clone());
     blocking(move || {
         mail_cache(&app2).purge_account(&id2);
@@ -488,10 +498,11 @@ fn oauth_discard(account_id: String, sign_in: u64) {
 #[tauri::command]
 async fn save_preferences(app: AppHandle, notifications: bool, alerts: bool) -> Res<()> {
     blocking(move || {
-        let mut cfg = config::load();
-        cfg.notifications = notifications;
-        cfg.alerts = alerts;
-        config::save(&cfg)?;
+        config::update(|cfg| {
+            cfg.notifications = notifications;
+            cfg.alerts = alerts;
+            Ok(())
+        })?;
         daemon::sync_or_reload(&app);
         Ok(())
     })
@@ -581,12 +592,19 @@ async fn save_ai_settings(app: AppHandle, settings: AiSettings) -> Res<()> {
         {
             return Err(tr!("Change cancelled"));
         }
-        // read again: the questions may have been open for a while
-        let mut cfg: AppConfig = config::load();
-        apply_ai_settings(&mut cfg, new, &settings.keys);
-        cfg.default_provider = settings.default_provider;
-        cfg.ai_style = settings.ai_style;
-        config::save(&cfg)
+        // on what is saved now: the questions may have been open for a while.
+        // The keys go to the keyring first: it may ask to be unlocked, and the file must not wait
+        static CHANGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = CHANGING.lock().unwrap_or_else(|p| p.into_inner());
+        let mut ai = config::load();
+        apply_ai_settings(&mut ai, new, &settings.keys);
+        config::update(|cfg| {
+            cfg.providers = ai.providers;
+            cfg.ai_keys = ai.ai_keys;
+            cfg.default_provider = settings.default_provider;
+            cfg.ai_style = settings.ai_style;
+            Ok(())
+        })
     })
     .await
 }
