@@ -35,7 +35,7 @@
 
 <div class="backdrop" role="presentation" onclick={(e) => e.target === e.currentTarget && close()}>
   <div class="sheet" bind:this={sheet} use:modal role={danger ? "alertdialog" : "dialog"} aria-modal="true" aria-label={t("Open link")} aria-describedby="link-host link-why">
-    <div class="icon" class:danger><Icon name={danger ? "junk" : "forward"} size={22} /></div>
+    {#if danger}<div class="icon"><Icon name="junk" size={26} /></div>{/if}
     <h2>{danger ? t("This link may be deceptive") : t("Open the link in the browser?")}</h2>
     <p class="host" id="link-host">{link.host}</p>
     <p class="url">{link.url}</p>
@@ -74,27 +74,19 @@
     animation: var(--enter-sheet);
   }
   .icon {
-    width: 44px;
-    height: 44px;
-    margin: 0 auto 10px;
-    border-radius: 50%;
-    display: grid;
-    place-items: center;
-    background: var(--accent-soft);
-    color: var(--accent-on-soft);
-  }
-  .icon.danger {
-    background: var(--danger-soft);
+    display: flex;
+    justify-content: center;
+    margin-bottom: 8px;
     color: var(--danger);
   }
   h2 {
     margin: 0 0 8px;
-    font-size: 14px;
+    font-size: 15px;
   }
   .host {
     margin: 0;
     font-size: 17px;
-    font-weight: 700;
+    font-weight: 600;
     overflow-wrap: anywhere;
   }
   .url {
@@ -114,7 +106,7 @@
     border-radius: 8px;
     background: var(--danger-soft);
     color: var(--danger);
-    font-size: 12.5px;
+    font-size: 12px;
   }
   .actions {
     display: flex;

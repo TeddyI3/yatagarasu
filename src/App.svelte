@@ -27,7 +27,7 @@
   import { roomFor } from "#lib/zoom.js";
   import { parseTarget, type Target } from "#lib/tray.js";
 
-  // native title bar: "Inbox — 3 unread · Yatagarasu"
+  // native title bar: "Inbox · 3 unread · Yatagarasu"
   $effect(() => {
     if (app.mode === "calendar") {
       getCurrentWindow().setTitle(`${t("Calendar")} · Yatagarasu`).catch(() => {});
@@ -35,7 +35,7 @@
     }
     const name = app.accounts.length ? app.viewTitle : null;
     const unread = app.viewUnread;
-    const title = name ? `${name}${unread ? ` — ${t("{0} unread", unread)}` : ""} · Yatagarasu` : "Yatagarasu";
+    const title = name ? `${name}${unread ? ` · ${t("{0} unread", unread)}` : ""} · Yatagarasu` : "Yatagarasu";
     getCurrentWindow().setTitle(title).catch(() => {});
   });
 
@@ -450,7 +450,7 @@
     display: flex;
     flex-direction: column;
     gap: 3px;
-    font-size: 12.5px;
+    font-size: 12px;
   }
   .update-text span {
     color: var(--text-2);

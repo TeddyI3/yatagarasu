@@ -359,16 +359,7 @@
   }
   .item.on {
     background: var(--raised-selected);
-  }
-  .item.on::before {
-    content: "";
-    position: absolute;
-    left: 0;
-    top: 9px;
-    bottom: 9px;
-    width: 2px;
-    border-radius: 1px;
-    background: var(--accent);
+    box-shadow: inset 0 0 0 1px var(--accent);
   }
   .ico {
     display: flex;

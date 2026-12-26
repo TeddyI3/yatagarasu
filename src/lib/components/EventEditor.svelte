@@ -149,7 +149,7 @@
         <span class="k">{t("Calendar")}</span>
         <select class="field" bind:value={calendarUrl} disabled={!!existing} aria-label={t("Calendar")}>
           {#each calendars as c (c.url)}
-            <option value={c.url}>{c.name} — {accountLabel(c.account)}</option>
+            <option value={c.url}>{c.name} · {accountLabel(c.account)}</option>
           {/each}
         </select>
 
@@ -231,8 +231,8 @@
     border: 0;
     outline: none;
     background: none;
-    font-size: 19px;
-    font-weight: 700;
+    font-size: 20px;
+    font-weight: 600;
     padding: 2px 0 12px;
     margin-bottom: 12px;
     border-bottom: 0.5px solid var(--separator);
@@ -266,7 +266,7 @@
     display: flex;
     align-items: center;
     gap: 7px;
-    font-size: 12.5px;
+    font-size: 12px;
   }
   .notes {
     height: 78px;

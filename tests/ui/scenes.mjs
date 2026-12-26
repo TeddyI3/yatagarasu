@@ -124,6 +124,20 @@ export const scenes = {
   "settings-general": { run: settings(3) },
   "settings-diagnostics": { run: async (b) => (await settings(3)(b), await press(b, "Show diagnostics|Mostra"), await b.until(() => document.querySelector(".diag"))) },
   "settings-new-version": { load: "update=1", run: async (b) => (await settings(3)(b), await press(b, "Check for updates|Controlla"), await b.until(() => document.querySelector(".found"))) },
+  "settings-mail": { run: settings(4) },
+  "toast-undo": { run: async (b) => (await read()(b), await then(b, () => b.keys("e"), ".toast .undo")) },
+  "undo-send": {
+    load: "ls.undoSend=30",
+    run: async (b) => {
+      await read()(b);
+      await then(b, ctrl("r"), "[role=dialog]");
+      await b.settle();
+      await then(b, () => b.keys(KEY.ctrl, KEY.enter), ".toast.leaving");
+    },
+  },
+  "palette-search": { run: async (b) => (await read()(b), await then(b, ctrl("k"), ".palette .item"), await b.type("mara")) },
+  "calendar-menu": { run: async (b) => (await calendar(b), await b.until(() => document.querySelector(".block")), await b.js(() => document.querySelector(".block").scrollIntoView({ block: "center" })), await then(b, () => b.menu(".block"), ".ctx")) },
+  "sidebar-hidden": { run: async (b) => (await read()(b), await b.keys(KEY.ctrl, "b")) },
   "new-version": { load: "update=1", run: async (b) => (await scenes["settings-new-version"].run(b), await then(b, () => b.keys(KEY.esc), ".update")) },
   "link": { run: async (b) => (await read()(b), await then(b, () => b.js(() => window.__emit("mail://open-link", "https://cedarbooks.example/new")), "[role=dialog]")) },
   "link-suspect": { run: async (b) => (await read()(b), await then(b, () => b.js(() => window.__emit("mail://open-link", "http://xn--cedarbooks-x.example/new")), "[role=alertdialog]")) },

@@ -254,9 +254,9 @@
   .primary {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     height: 32px;
-    padding: 0 10px 0 12px;
+    padding: 0 8px;
     margin-bottom: 8px;
     border-radius: 8px;
     background: var(--primary);
@@ -267,11 +267,18 @@
   .primary:hover {
     filter: brightness(1.08);
   }
+  .primary:active {
+    background: color-mix(in oklch, var(--primary) 82%, var(--bg));
+    filter: none;
+  }
   .primary span {
     flex: 1;
+    white-space: nowrap;
     text-align: left;
   }
   kbd.on-primary {
+    padding: 0;
+    white-space: nowrap;
     border: 0;
     color: inherit;
     opacity: 0.6;

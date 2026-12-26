@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { app } from "#lib/state.svelte.js";
+  import { app, roleTitle } from "#lib/state.svelte.js";
   import { slide } from "svelte/transition";
   import { api, displayName, errorText, msgKey, type Contact, type FullMessage } from "#lib/api.js";
   import { fileSize, initials, longDate, misleadingName, safeName, shortDate } from "#lib/format.js";
@@ -40,7 +40,9 @@
     const a = head && app.account(head.account);
     return a ? { name: a.name || a.email, email: a.email, mark: app.markOf(a.id).color } : null;
   });
-  let folderName = $derived(head ? (app.folderOf(head.account, head.folder)?.name ?? head.folder) : "");
+  let folder = $derived(head ? app.folderOf(head.account, head.folder) : undefined);
+  /** the name the sidebar shows, not the server's ("INBOX") */
+  let folderName = $derived((folder?.role && roleTitle[folder.role]) || (folder?.name ?? head?.folder ?? ""));
   let firstName = $derived(head ? displayName(head.from).split(/\s+/)[0] : "");
   /** Reply and forward: the message on screen, or the one that is opening once it is here. */
   const act = (f: (full: FullMessage) => void) => (m ? f(m) : void app.withFull(target, f));
@@ -106,7 +108,6 @@
     {#if multi}
       {@const n = app.pickedMessages.length}
       <div class="placeholder picked">
-        <div class="stack" aria-hidden="true"><span></span><span></span><span><Icon name="envelope" size={30} /></span></div>
         <p class="count">{tn("{0} message selected", "{0} messages selected", n)}</p>
         <div class="actions">
           <button class="btn" onclick={() => app.pickedFlag("seen", anyUnread)}>
@@ -237,31 +238,6 @@
 {/if}
 
 <style>
-  .picked .stack {
-    position: relative;
-    width: 76px;
-    height: 64px;
-  }
-  .picked .stack span {
-    position: absolute;
-    inset: 6px 8px 0;
-    border-radius: 10px;
-    background: var(--bg-input);
-    box-shadow: inset 0 0 0 1px var(--separator-strong);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    color: var(--accent);
-  }
-  .picked .stack span:nth-child(1) {
-    transform: rotate(-8deg) translate(-6px, 2px);
-  }
-  .picked .stack span:nth-child(2) {
-    transform: rotate(6deg) translate(6px, 1px);
-  }
-  .picked .stack span:nth-child(3) {
-    background: var(--bg);
-  }
   .picked .count {
     font-size: 17px;
     font-weight: 600;
@@ -272,7 +248,7 @@
     flex-wrap: wrap;
     justify-content: center;
     gap: 8px;
-    max-width: 420px;
+    max-width: 480px;
   }
   .picked .link {
     font-size: 12px;
@@ -520,8 +496,9 @@
     gap: 10px;
     max-width: 280px;
     padding: 10px 12px;
-    border-radius: 12px;
-    box-shadow: var(--shadow-card);
+    border-radius: 8px;
+    /* a control inside the card, not a second card */
+    box-shadow: inset 0 0 0 1px var(--separator-strong);
     color: var(--text-2);
     text-align: left;
     transition: background-color var(--motion-leave);

@@ -127,7 +127,7 @@
 <!-- takes the focus: Enter edits, Delete deletes (App.svelte), Esc goes back to the event -->
 <div class="popover" bind:this={el} use:layer style:left="{left}px" style:top="{top}px" style:--c={cal.colorOf(ev.calendar)} style:--ink={inkOn(cal.colorOf(ev.calendar))} role="dialog" aria-label={ev.title}>
   <div class="head">
-    <span class="bar"></span>
+    <span class="key"></span>
     <h2>{ev.title}</h2>
   </div>
 
@@ -207,14 +207,13 @@
         <p class="ask" role="alert">{t("Delete only this event or the whole series?")}</p>
         <button class="btn danger" onclick={() => cal.remove(ev, true)}>{t("Only this one")}</button>
         <button class="btn danger" onclick={() => cal.remove(ev, false)}>{t("Whole series")}</button>
-        <span class="spacer"></span>
-        <button class="btn" bind:this={cancelChoice} onclick={() => (cal.choosing = false)}>{t("Cancel")}</button>
+        <button class="btn cancel" bind:this={cancelChoice} onclick={() => (cal.choosing = false)}>{t("Cancel")}</button>
       {:else}
         <button class="btn danger" onclick={() => (ev.recurring ? (cal.choosing = true) : cal.askRemove(ev))}>
           <Icon name="trash" size={13} /> {t("Delete")}
         </button>
         <span class="spacer"></span>
-        <button class="btn primary" onclick={() => cal.edit(ev)}>{t("Edit")}</button>
+        <button class="btn" class:primary={!join} onclick={() => cal.edit(ev)}>{t("Edit")}</button>
       {/if}
     </div>
   {/if}
@@ -239,16 +238,20 @@
     align-items: stretch;
     margin-bottom: 10px;
   }
-  .bar {
-    width: 4px;
-    border-radius: 2px;
+  /* the calendar's color, as the box next to its name in the sidebar */
+  .key {
+    width: 12px;
+    height: 12px;
+    margin-top: 4px;
+    border-radius: 4px;
     background: var(--c);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--c) 60%, var(--text));
     flex-shrink: 0;
   }
   h2 {
     margin: 0;
     font-size: 15px;
-    font-weight: 700;
+    font-weight: 600;
     line-height: 1.3;
     overflow-wrap: anywhere;
     user-select: text;
@@ -258,7 +261,7 @@
     display: flex;
     gap: 8px;
     align-items: flex-start;
-    font-size: 12.5px;
+    font-size: 12px;
     margin: 6px 0;
     color: var(--text);
   }
@@ -268,7 +271,6 @@
     color: var(--text-3);
   }
   .day {
-    text-transform: capitalize;
     font-weight: 500;
   }
   .muted {
@@ -283,7 +285,7 @@
     margin-top: 10px;
     padding-top: 10px;
     border-top: 0.5px solid var(--separator);
-    font-size: 12.5px;
+    font-size: 12px;
     white-space: pre-wrap;
     max-height: 200px;
     overflow-y: auto;
@@ -298,6 +300,13 @@
     flex-wrap: wrap;
     gap: 6px;
     margin-top: 12px;
+  }
+  /* the three choices stay on one row in Italian too */
+  .ask ~ .btn {
+    padding-inline: 8px;
+  }
+  .ask ~ .cancel {
+    margin-left: auto;
   }
   .join {
     display: flex;

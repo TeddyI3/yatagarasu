@@ -131,7 +131,8 @@
       if (!scroller) return;
       const showsToday = days.some((d) => sameDay(d, new Date()));
       const h = showsToday ? Math.max(0, new Date().getHours() - 1) : 7;
-      scroller.scrollTop = h * HOUR;
+      // a little above the hour: its label is centred on the line, and would be cut in half
+      scroller.scrollTop = Math.max(0, h * HOUR - 10);
     });
   });
 
@@ -263,6 +264,7 @@
             {#each onDay(d, cal.visible).filter((e) => e.allDay) as ev (ev.id)}
               <button
                 class="chip allday"
+                class:past={ev.end <= now.getTime()}
                 class:active={cal.selected?.ev.id === ev.id}
                 style:--c={cal.colorOf(ev.calendar)}
                 style:--ink={inkOn(cal.colorOf(ev.calendar))}
@@ -359,10 +361,15 @@
   h1 {
     margin: 0;
     font-size: 17px;
-    font-weight: 700;
+    font-weight: 600;
     letter-spacing: -0.015em;
-    text-transform: capitalize;
     white-space: nowrap;
+  }
+  /* first letter only: Italian writes months and days in lower case */
+  h1::first-letter,
+  .wk-head div::first-letter,
+  .wd::first-letter {
+    text-transform: uppercase;
   }
   .spacer {
     flex: 1;
@@ -390,6 +397,9 @@
     font-size: 12px;
     font-weight: 500;
     color: var(--text-2);
+  }
+  .seg button:hover:not(.on) {
+    color: var(--text);
   }
   .seg button.on {
     background: var(--bg-elevated);
@@ -452,7 +462,6 @@
     font-size: 12px;
     font-weight: 500;
     font-variant-numeric: tabular-nums;
-    text-transform: capitalize;
   }
   .num:hover {
     background: var(--bg-hover);
@@ -481,20 +490,24 @@
   /* the calendar's colour is a tint and a mark, never the text: any colour a
      server sends has to stay readable */
   .chip.allday {
-    background: color-mix(in srgb, var(--c) 22%, transparent);
-    box-shadow: inset 3px 0 0 var(--c);
-    padding-left: 8px;
+    background: color-mix(in srgb, var(--c) 24%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--c) 70%, var(--text));
     font-weight: 500;
+  }
+  .chip.allday:hover {
+    background: color-mix(in srgb, var(--c) 38%, transparent);
   }
   .chip.active {
     background: var(--c);
     color: var(--ink);
   }
   .chip .dot {
-    width: 7px;
-    height: 7px;
+    width: 8px;
+    height: 8px;
     border-radius: 50%;
     background: var(--c);
+    /* light colors (yellow) keep an edge on a light ground */
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--c) 60%, var(--text));
     flex-shrink: 0;
   }
   .chip.active .dot {
@@ -554,7 +567,6 @@
   .wd {
     font-size: 12px;
     color: var(--text-2);
-    text-transform: capitalize;
   }
   .dn {
     font-size: 17px;
@@ -633,13 +645,14 @@
     flex-direction: column;
     align-items: flex-start;
     gap: 1px;
-    padding: 2px 5px 2px 6px;
+    padding: 1px 5px;
     border-radius: 5px;
     overflow: hidden;
     text-align: left;
-    background: color-mix(in srgb, var(--c) 20%, var(--bg));
+    background: color-mix(in srgb, var(--c) 22%, var(--bg));
     color: var(--text);
-    border-left: 3px solid var(--c);
+    /* the whole edge says the calendar, darkened so that light colors show too */
+    border: 1px solid color-mix(in srgb, var(--c) 70%, var(--text));
     /* border in the background color: overlapping events stay distinct */
     box-shadow: 0 0 0 1px var(--bg);
     font-size: 12px;
@@ -651,15 +664,18 @@
   .block.past {
     background: color-mix(in srgb, var(--c) 10%, var(--bg));
     color: var(--text-2);
-    border-left-color: color-mix(in srgb, var(--c) 55%, var(--bg));
+    border-color: color-mix(in srgb, var(--c) 55%, var(--text-3));
+  }
+  .block.past:hover {
+    background: color-mix(in srgb, var(--c) 20%, var(--bg));
   }
   .block.active {
     background: var(--c);
     color: var(--ink);
-    border-left-color: var(--c);
+    border-color: color-mix(in srgb, var(--c) 70%, var(--text));
   }
   .block.narrow {
-    padding: 2px 3px 2px 4px;
+    padding: 1px 2px;
     font-size: 11px;
   }
   .block.narrow .b-title {
@@ -719,12 +735,17 @@
     color: var(--text-2);
     font-weight: 400;
   }
+  /* over: hollow, and still 3:1 against the ground (yellow on white too) */
   .chip.past:not(.active, .allday) .dot {
-    opacity: 0.45;
+    background: transparent;
+    box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--c) 60%, var(--text));
   }
   .chip.allday.past:not(.active) {
     background: color-mix(in srgb, var(--c) 10%, transparent);
-    box-shadow: inset 3px 0 0 color-mix(in srgb, var(--c) 45%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--c) 55%, var(--text-3));
+  }
+  .chip.allday.past:hover:not(.active) {
+    background: color-mix(in srgb, var(--c) 22%, transparent);
   }
   .now {
     position: absolute;

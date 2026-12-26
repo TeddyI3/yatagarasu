@@ -358,7 +358,7 @@
         </form>
       {:else if aiMode === "running"}
         <div class="ai-running">
-          <span class="ai-gradient-text">{t("The assistant is writing…")}</span>
+          <span>{t("The assistant is writing…")}</span>
           <button class="btn small" onclick={() => current?.cancel()}>{t("Stop")}</button>
         </div>
       {:else if aiMode === "setup"}
@@ -468,6 +468,10 @@
     color: inherit;
     opacity: 0.6;
   }
+  .send:active:not(:disabled) {
+    background: color-mix(in oklch, var(--primary) 82%, var(--bg));
+    filter: none;
+  }
   .send:disabled {
     opacity: 0.6;
   }
@@ -525,17 +529,20 @@
     gap: 5px;
     height: 26px;
     padding: 0 10px;
-    border-radius: 13px;
+    border-radius: 8px;
     font-size: 12px;
     font-weight: 500;
     background: var(--bg-input);
     box-shadow: inset 0 0 0 1px var(--separator-strong);
   }
-  .ai-chip:hover {
-    background: var(--bg-selected-muted);
+  .ai-chip:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--text) 7%, var(--bg-input));
+  }
+  .ai-chip:active:not(:disabled) {
+    background: color-mix(in srgb, var(--text) 14%, var(--bg-input));
   }
   .ai-chip :global(svg:first-child) {
-    color: var(--ai-3);
+    color: var(--accent-text);
   }
   .ai-chip.plain {
     color: var(--text-2);
@@ -549,10 +556,10 @@
     padding: 0 4px 0 10px;
     border-radius: 9px;
     background: var(--bg-input);
-    box-shadow: 0 0 0 1.5px var(--ai-3);
+    box-shadow: 0 0 0 1.5px var(--accent-text);
   }
   .ai-input :global(svg) {
-    color: var(--ai-3);
+    color: var(--accent-text);
   }
   .ai-input input {
     flex: 1;
@@ -584,7 +591,7 @@
     padding: 8px 14px;
     background: color-mix(in srgb, var(--accent) 10%, transparent);
     border-bottom: 0.5px solid var(--separator);
-    font-size: 12.5px;
+    font-size: 12px;
   }
   .closing span {
     flex: 1;

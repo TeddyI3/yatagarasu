@@ -47,7 +47,7 @@
         class:on={app.scope === a.id || !multi}
         aria-pressed={multi ? app.scope === a.id : undefined}
         aria-label={withUnread(a.name || a.email, unread(a.id))}
-        title={multi ? t("Only {0} — {1}", a.name || a.email, a.email) : t("Inbox — {0}", a.email)}
+        title={multi ? t("Only {0} · {1}", a.name || a.email, a.email) : t("Inbox · {0}", a.email)}
         style:--c={mark.color}
         style:color={mark.ink}
         onclick={() => pick(a.id)}
