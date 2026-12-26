@@ -74,6 +74,18 @@
   const waiting = $derived(oauthState === "waiting");
   /** the account as it was at the last sign-in: the access is for that one only */
   let granted = $state.raw<Account | null>(null);
+  /** ticket of that sign-in, kept by the backend until the account is saved */
+  let signIn: number | null = null;
+  const ticket = () => (account.auth === "oauth2" ? signIn : null);
+  const discard = (id: string, signIn: number) => api.oauthDiscard(id, signIn).catch(() => {});
+  /** what was authorized and not saved does not outlive the form */
+  function leaveSignIn() {
+    if (oauthState === "waiting") api.oauthCancel().catch(() => {});
+    if (signIn !== null) discard(account.id, signIn);
+    signIn = null;
+    granted = null;
+    oauthState = "idle";
+  }
   const access = (a: Account) => JSON.stringify([a.email.trim(), a.username.trim(), a.oauth]);
   const host = (h: string) => h.trim().toLowerCase();
   /** the form is no longer what was authorized (servers still empty at the sign-in can be filled in) */
@@ -84,7 +96,7 @@
   let hint = $state("");
 
   function edit(id: string | null) {
-    if (oauthState === "waiting") api.oauthCancel();
+    leaveSignIn();
     editingId = id;
     const a = id ? app.account(id) : null;
     account = a ? strip(a) : blank();
@@ -92,8 +104,6 @@
     password = "";
     prevEmail = account.email;
     accountStatus = null;
-    oauthState = "idle";
-    granted = null;
     hint = "";
     manual = false;
   }
@@ -153,6 +163,8 @@
   /** full form instead of the simple flow */
   let manual = $state(false);
   const quick = $derived(!saved && cloud !== null && !manual);
+  /** the one-click sign-in says how it goes where its note is: nothing is added, the window stays still */
+  const inPlace = $derived(quick && cloud !== null && builtin[cloud]);
   let msClientId = $state("");
   /** Gmail without built-in credentials: the app password is suggested, the Google Cloud registration on request */
   let googleSetup = $state(false);
@@ -228,8 +240,12 @@
     oauthState = "waiting";
     accountStatus = { ok: true, text: t("Complete the sign-in in the browser…") };
     try {
-      await api.oauthConnect(asked);
-      if (account !== form || oauthState !== "waiting") return false; // left meanwhile: the answer is not for this form
+      const got = await api.oauthConnect(asked);
+      if (account !== form || oauthState !== "waiting") {
+        discard(asked.id, got); // left meanwhile: the answer is not for this form
+        return false;
+      }
+      signIn = got;
       granted = asked;
       oauthState = "done";
       accountStatus = { ok: true, text: saves ? t("Access authorized.") : saved ? t("Access authorized. Press “Save” to store it.") : t("Access authorized. Press “Add” to store it.") };
@@ -253,7 +269,7 @@
     busy = true;
     accountStatus = null;
     try {
-      accountStatus = { ok: true, text: await api.testAccount($state.snapshot(account), cleanPassword() || null) };
+      accountStatus = { ok: true, text: await api.testAccount($state.snapshot(account), cleanPassword() || null, ticket()) };
     } catch (e) {
       accountStatus = { ok: false, text: errorText(e) };
     } finally {
@@ -269,7 +285,7 @@
     if (refused()) return;
     busy = true;
     try {
-      const r = await api.saveAccount($state.snapshot(account), account.auth === "password" ? cleanPassword() || null : null);
+      const r = await api.saveAccount($state.snapshot(account), account.auth === "password" ? cleanPassword() || null : null, ticket());
       await app.reloadConfig();
       app.notify(r.inKeyring ? t("Account saved") : t("Account saved (keyring not available: credentials in the configuration file)"));
       edit(r.id);
@@ -603,10 +619,7 @@
     close();
   }
   // a sign-in left half way does not go on behind the closed window
-  onMount(() => () => {
-    if (oauthState === "waiting") api.oauthCancel();
-    oauthState = "idle";
-  });
+  onMount(() => () => leaveSignIn());
 </script>
 
 <svelte:window onkeydown={onKey} />
@@ -685,19 +698,23 @@
               <span></span>
               <div class="quick">
                 {#if builtin[cloud]}
-                  {#if oauthState === "waiting"}
-                    <div class="oauth-row">
-                      <div class="spinner"></div>
-                      <span>{t("Complete the sign-in in the browser…")}</span>
-                      <button class="btn" onclick={() => api.oauthCancel()}>{t("Cancel")}</button>
-                    </div>
-                  {:else}
-                    <button class="btn primary big" disabled={busy} onclick={quickSignIn}>
-                      {#if busy}<div class="spinner"></div>{/if}
+                  <div class="oauth-row">
+                    <button class="btn primary big" disabled={busy || waiting} onclick={quickSignIn}>
+                      {#if busy || waiting}<div class="spinner"></div>{/if}
                       {t("Sign in with {0}", cloudName(cloud))}
                     </button>
-                    <p class="small-note">{t("The browser opens: sign in and authorize Yatagarasu. No password is needed here.")}</p>
-                  {/if}
+                    {#if waiting}<button class="btn big" onclick={() => api.oauthCancel()}>{t("Cancel")}</button>{/if}
+                  </div>
+                  <!-- the note keeps its room under what takes its place; only a long error needs more -->
+                  <div class="said">
+                    <p class="small-note" class:held={accountStatus}>{t("The browser opens: sign in and authorize Yatagarasu. No password is needed here.")}</p>
+                    {#if accountStatus}
+                      {#key accountStatus}
+                        <p class="small-note" class:done={oauthState === "done" && accountStatus.ok} class:bad={!accountStatus.ok} role={accountStatus.ok ? "status" : "alert"}>
+                          {#if oauthState === "done" && accountStatus.ok}<Icon name="check" size={13} />{/if}{accountStatus.text}</p>
+                      {/key}
+                    {/if}
+                  </div>
                 {:else if cloud === "google" && !googleSetup}
                   <div class="setup">
                     <b>{t("Connect Gmail with an app password")}</b>
@@ -847,7 +864,7 @@
               {t("The system keyring is not available: the credentials are saved in the configuration file (readable only by your user). Enable a keyring (KWallet, GNOME Keyring) and save the account again.")}
             </div>
           {/if}
-          {#if accountStatus}
+          {#if accountStatus && !inPlace}
             <div class="status" class:ok={accountStatus.ok} role={accountStatus.ok ? "status" : "alert"}>{accountStatus.text}</div>
           {/if}
         </div>
@@ -1718,6 +1735,40 @@
     height: 34px;
     padding: 0 18px;
     font-size: 13px;
+  }
+  /* the sign-in button keeps a side room for its spinner: the label does not move when it turns */
+  .quick .oauth-row .btn.primary {
+    position: relative;
+    padding: 0 28px;
+  }
+  .quick .oauth-row .btn.primary .spinner {
+    position: absolute;
+    inset: 0 auto 0 8px;
+    margin: auto 0;
+  }
+  .said {
+    display: grid;
+  }
+  .said > p {
+    grid-area: 1 / 1;
+    overflow-wrap: anywhere;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  .said > .held {
+    visibility: hidden;
+  }
+  .said > .done {
+    color: var(--success);
+    font-weight: 600;
+  }
+  .said > .bad {
+    color: var(--danger);
+    white-space: pre-wrap;
+  }
+  .said :global(svg) {
+    margin-right: 4px;
+    vertical-align: -2px;
   }
   .setup {
     display: flex;
