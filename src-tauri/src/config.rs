@@ -155,6 +155,8 @@ impl AppConfig {
 pub fn config_dir() -> Result<PathBuf, String> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
+        // the tests never use the configuration of who runs them
+        .or_else(|| cfg!(test).then(|| std::env::temp_dir().join(format!("yata-tests-{}", std::process::id()))))
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         .ok_or_else(|| tr!("Cannot determine the configuration folder"))?;
     Ok(base.join("yatagarasu"))
@@ -171,8 +173,8 @@ pub fn new_account_id(existing: &[Account]) -> String {
 }
 
 /// In-memory configuration: read from disk only once and updated on every
-/// `save`. Yatagarasu is the only writer of the file, and the configuration is
-/// needed by every IMAP command: reading and parsing it each time cost I/O.
+/// `save`, because every IMAP command needs it. The daemon writes the file too,
+/// so this copy can be old: it is for reading, changes go through `update`.
 fn memory() -> &'static std::sync::RwLock<Option<AppConfig>> {
     static M: std::sync::OnceLock<std::sync::RwLock<Option<AppConfig>>> = std::sync::OnceLock::new();
     M.get_or_init(Default::default)
@@ -206,6 +208,44 @@ pub fn reload() -> AppConfig {
 /// save made meanwhile stays in it.
 pub fn on_disk() -> AppConfig {
     load_from_disk().unwrap_or_else(load)
+}
+
+/// Changes the configuration: what is on disk now, with only the change of `f`.
+/// The app and the daemon write the same file, one at a time. An error of `f`
+/// saves nothing. `f` must not renew tokens, call `update` or use the keyring,
+/// which may wait for the user. A file that cannot be read is set aside, not lost.
+pub fn update<T>(f: impl FnOnce(&mut AppConfig) -> Result<T, String>) -> Result<T, String> {
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _guard = WRITING.lock().unwrap_or_else(|p| p.into_inner());
+    let _file_guard = lock_file(".config.lock");
+    let damaged = load_from_disk().is_none();
+    let mut cfg = reload();
+    let done = f(&mut cfg)?;
+    let aside = config_path()?.with_extension("json.damaged");
+    let moved = damaged && fs::rename(config_path()?, &aside).is_ok();
+    if let Err(e) = save(&cfg) {
+        if moved {
+            let _ = fs::rename(&aside, config_path()?);
+        }
+        return Err(e);
+    }
+    Ok(done)
+}
+
+/// Advisory lock between the app and the daemon, held until the file is dropped.
+/// `None` if it cannot be had: no folder yet, or a file system without locks.
+pub fn lock_file(name: &str) -> Option<fs::File> {
+    let dir = config_dir().ok().filter(|d| d.is_dir())?;
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(dir.join(name)).ok()?;
+    file.lock().ok()?;
+    Some(file)
 }
 
 fn reloaded(disk: Option<AppConfig>, memory: Option<AppConfig>) -> AppConfig {
@@ -248,17 +288,16 @@ fn load_from_disk() -> Option<AppConfig> {
             seen.insert(id);
         }
     }
-    let dropped = crate::ai::drop_unused_default(&mut cfg.providers, &mut cfg.default_provider);
-    if crate::ai::upgrade_legacy(&mut cfg.providers) || dropped {
-        let _ = save(&cfg);
-    }
+    // not written here: reading takes no lock. The next `update` saves them
+    crate::ai::drop_unused_default(&mut cfg.providers, &mut cfg.default_provider);
+    crate::ai::upgrade_legacy(&mut cfg.providers);
     Some(cfg)
 }
 
 /// Atomic write: temporary file created with 0600 permissions, then `rename`.
 /// There is no moment when the config (which may contain the password) is
-/// readable by other users (AUD-006).
-pub fn save(cfg: &AppConfig) -> Result<(), String> {
+/// readable by other users (AUD-006). Private: whoever changes something uses `update`.
+fn save(cfg: &AppConfig) -> Result<(), String> {
     let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
     write_private_file("config.json", json.as_bytes())?;
     *memory().write().unwrap_or_else(|p| p.into_inner()) = Some(cfg.clone());
@@ -460,5 +499,80 @@ mod tests {
         assert!(read_config(&dir.join("absent.json")).unwrap().is_none());
         assert!(read_config(&dir).is_err()); // it is there, but it is not a file
         fs::remove_dir(&dir).unwrap();
+    }
+
+    /// In a process of its own, with its own configuration folder.
+    #[test]
+    fn a_change_keeps_what_others_wrote() {
+        const DIR: &str = "YATA_CONFIG_TEST";
+        let Some(dir) = std::env::var_os(DIR) else {
+            let dir = std::env::temp_dir().join(format!("yata-update-{}", std::process::id()));
+            fs::create_dir_all(dir.join("yatagarasu")).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "config::tests::a_change_keeps_what_others_wrote", "--nocapture"])
+                .env(DIR, &dir)
+                .env("XDG_CONFIG_HOME", &dir)
+                .output()
+                .unwrap();
+            fs::remove_dir_all(&dir).unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"), "the test was not found by its name");
+            return;
+        };
+        assert!(config_dir().unwrap().starts_with(&dir));
+        let account = |id: String| Account { id, fallback_password: Some("OLD".into()), ..Default::default() };
+        let token = |c: &AppConfig| c.account("acc1").unwrap().fallback_password.clone().unwrap();
+        fn set(f: impl FnOnce(&mut AppConfig)) {
+            update(|c| {
+                f(c);
+                Ok(())
+            })
+            .unwrap();
+        }
+        set(|c| c.accounts.push(account("acc1".into())));
+
+        // the daemon renews the token: it writes the file, not the memory of this process
+        let path = config_path().unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace("OLD", "NEW")).unwrap();
+        assert_eq!(token(memory().read().unwrap().as_ref().unwrap()), "OLD");
+        set(|c| c.notifications = !c.notifications);
+        assert_eq!(token(&on_disk()), "NEW");
+        assert_eq!(token(memory().read().unwrap().as_ref().unwrap()), "NEW");
+
+        // a change that fails saves nothing
+        assert!(update(|c| { c.accounts.clear(); Err::<(), _>("no".to_string()) }).is_err());
+        assert_eq!(on_disk().accounts.len(), 1);
+
+        // the other process has the lock: the change waits, and sees what was written meanwhile
+        let other = lock_file(".config.lock").unwrap();
+        let waiting = std::thread::spawn(|| set(|c| c.alerts = !c.alerts));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!waiting.is_finished());
+        fs::write(&path, fs::read_to_string(&path).unwrap().replace("NEW", "NEWER")).unwrap();
+        drop(other);
+        waiting.join().unwrap();
+        assert_eq!(token(&on_disk()), "NEWER");
+
+        // many at once: none is lost
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                s.spawn(move || (0..10).for_each(|n| set(|c| c.accounts.push(account(format!("t{t}-{n}"))))));
+            }
+        });
+        assert_eq!(on_disk().accounts.len(), 41);
+
+        // damaged at startup, with nothing in memory: the change is saved, the old file stays beside it
+        fs::write(&path, "{ damaged").unwrap();
+        *memory().write().unwrap() = None;
+        set(|c| c.accounts.push(account("acc1".into())));
+        assert_eq!(on_disk().accounts.len(), 1);
+        assert_eq!(fs::read_to_string(path.with_extension("json.damaged")).unwrap(), "{ damaged");
+
+        // reading never writes, also when there is an old command to replace
+        let old = fs::read_to_string(&path).unwrap().replace("\"providers\": []", r#""providers": [{"id":"codex","name":"Codex","command":"codex exec --skip-git-repo-check --sandbox read-only --color never -"}]"#);
+        fs::write(&path, &old).unwrap();
+        assert_ne!(reload().providers[0].command, "codex exec --skip-git-repo-check --sandbox read-only --color never -");
+        assert_eq!(fs::read_to_string(&path).unwrap(), old);
     }
 }

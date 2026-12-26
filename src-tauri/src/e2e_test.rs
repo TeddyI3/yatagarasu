@@ -200,7 +200,7 @@ fn e2e() {
 #[test]
 #[ignore]
 fn e2e_lanes_do_not_block() {
-    use crate::config::{self, AppConfig};
+    use crate::config;
     use mail::Lane;
     use std::{sync::Arc, time::{Duration, Instant}};
     if std::env::var("YATA_E2E").is_err() {
@@ -210,7 +210,11 @@ fn e2e_lanes_do_not_block() {
     assert!(dir.contains("yata-e2e"), "set XDG_CONFIG_HOME to a test folder");
     let mut acc = account();
     acc.fallback_password = Some("pass".into());
-    config::save(&AppConfig { accounts: vec![acc], ..Default::default() }).unwrap();
+    config::update(|c| {
+        c.accounts = vec![acc];
+        Ok(())
+    })
+    .unwrap();
 
     let st = Arc::new(mail::ImapState::default());
     let bg = {

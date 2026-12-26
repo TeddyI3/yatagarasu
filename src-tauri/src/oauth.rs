@@ -357,10 +357,6 @@ fn refresh_lock(account_id: &str) -> std::sync::Arc<Mutex<()>> {
 /// refresh token (avoiding conflicts with providers that rotate it).
 #[cfg(not(test))]
 fn cross_process_lock(account_id: &str) -> Option<std::fs::File> {
-    let dir = config::config_dir().ok()?;
-    if !dir.is_dir() {
-        return None;
-    }
     let safe: String = account_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
@@ -369,17 +365,7 @@ fn cross_process_lock(account_id: &str) -> Option<std::fs::File> {
     if safe.is_empty() {
         return None;
     }
-    let path = dir.join(format!(".oauth-{safe}.lock"));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts.open(&path).ok()?;
-    file.lock().ok()?;
-    Some(file)
+    config::lock_file(&format!(".oauth-{safe}.lock"))
 }
 
 #[cfg(test)]
@@ -442,11 +428,11 @@ pub fn access_token(account: &Account) -> Result<String, String> {
     if let Some(new_refresh) = rotated.filter(|r| r != &refresh) {
         // some providers rotate the refresh token: save the new one
         if holder.fallback_password.is_some() || !config::store_secret(&account.id, &new_refresh) {
-            let mut cfg = config::reload();
-            if let Some(a) = cfg.accounts.iter_mut().find(|a| a.id == account.id) {
+            let _ = config::update(|cfg| {
+                let a = cfg.accounts.iter_mut().find(|a| a.id == account.id && same_sign_in(a, account)).ok_or_else(|| tr!("Account not found"))?;
                 a.fallback_password = Some(new_refresh);
-                let _ = config::save(&cfg);
-            }
+                Ok(())
+            });
         }
     }
     remember(&account.id, access.clone(), expires);
